@@ -1,0 +1,199 @@
+"""Explicit, machine-local permission to manage one documented provider profile.
+
+A connection is not an account login and does not attest vendor signing or a
+running client. No provider subprocess, credentials, or config contents are read.
+Must be called under the bridge's app-data lock.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import stat
+
+import app_homes
+import desktop_skills
+import install as core
+import jetbrains_acp
+
+PROVIDERS=tuple(desktop_skills.PROFILES)
+STATE='provider-connections.json'
+CONFIG={
+    'codex':('.codex/config.toml',),
+    'claude':('.claude/settings.json',),
+    'antigravity':('.gemini/config/config.json','.gemini/antigravity-cli/settings.json'),
+    'muse':('.config/muse/settings.json',),
+    'grok-desktop':('.grok/config.toml',),
+    'junie':('.junie/config.json','.junie/settings.json'),
+}
+# The app's own profile folder: made by the app on first start, also when it never wrote a
+# settings file (Claude Code inside the Claude desktop app, for example).
+PROFILE_DIRS={'codex':'.codex','claude':'.claude','muse':'.config/muse','grok-desktop':'.grok',
+              # Junie makes this folder in any JetBrains IDE, also before it wrote settings.
+              'junie':'.junie'}
+
+
+def regular(p):
+    meta=p.lstat()
+    return (stat.S_ISREG(meta.st_mode) and meta.st_nlink==1 and
+            not (getattr(meta,'st_file_attributes',0)&0x400))
+
+
+def evidence(h, provider):
+    """Return only the validated profile identity, never provider data."""
+    if provider not in PROVIDERS:
+        return None
+    try:
+        # Look where the app itself looks: a setting may move its folder.
+        root=desktop_skills.root_for(h,provider)
+        possible=[app_homes.path(h,p) for p in CONFIG[provider]]
+        if any(p.is_symlink() or (p.exists() and not regular(p)) for p in possible):
+            return None  # a linked or odd settings file is never evidence
+        found=any(p.exists() for p in possible)
+        if not found and provider in PROFILE_DIRS:
+            folder=app_homes.path(h,PROFILE_DIRS[provider])
+            found=(folder.is_dir() and not folder.is_symlink()
+                   and not getattr(folder,'is_junction',lambda:False)())
+        if not found and provider in core.ADAPTERS:
+            cli=core.native_executable(provider,h.home)
+            found=bool(core.native_probe_executable(provider,h.home,cli))
+        if not found and provider in jetbrains_acp.AGENTS:
+            # Installed but never signed in: the maker's own program is enough, no login needed.
+            found=bool(jetbrains_acp.command(h,provider))
+        if not found:
+            return None
+        return core.sha(str(root).encode('utf-8'))
+    except (OSError,ValueError,TypeError,RuntimeError,core.HubError):
+        return None
+
+
+def _present(h, provider):
+    """The app seems to be on this computer: its program, or what it keeps in its default folder."""
+    kept=(*CONFIG[provider],*((PROFILE_DIRS[provider],) if provider in PROFILE_DIRS else ()))
+    if any(os.path.lexists(h.home/p) for p in kept):
+        return True
+    if provider in core.ADAPTERS:
+        return bool(core.native_executable(provider,h.home))
+    return bool(jetbrains_acp.command(h,provider))
+
+
+def _here(h, provider):
+    try:
+        return _present(h,provider)
+    except (OSError,ValueError,TypeError,RuntimeError,core.HubError):
+        return False
+
+
+def problem(h, provider):
+    """Why an app that is here cannot be managed, in words for the user; None without such a reason.
+
+    Only for an app without evidence: 'not installed' would then be untrue."""
+    name=desktop_skills.PROFILES[provider][0]
+    try:
+        if not _present(h,provider):
+            return None
+        skills=desktop_skills.PROFILES[provider][1]
+        kept=(*CONFIG[provider],*((PROFILE_DIRS[provider],) if provider in PROFILE_DIRS else ()))
+        try:  # A setting that names no usable folder: app_homes says which one and why.
+            for rel in (skills,*kept):
+                app_homes.locate(h,rel)
+        except core.HubError as error:
+            return str(error)
+        try:
+            desktop_skills.root_for(h,provider)
+        except core.HubError:
+            return (f'De skillmap van {name} is een koppeling of geen gewone map: {app_homes.shown(h,skills)}. '
+                    'AgentHub wijzigt alleen een gewone map.')
+        for rel in CONFIG[provider]:
+            try:
+                path=app_homes.path(h,rel); odd=path.exists() and not regular(path)
+            except core.HubError:
+                odd=True
+            if odd:
+                return (f'Het instellingenbestand van {name} is een koppeling of geen gewoon bestand: '
+                        f'{app_homes.shown(h,rel)}. AgentHub gebruikt alleen een gewoon bestand.')
+        for moved in app_homes.moved(h).items():
+            if any(rel==moved[0] or rel.startswith(moved[0]+'/') for rel in kept) and not os.path.lexists(moved[1]):
+                return f'De map die voor {name} is ingesteld, bestaat niet: {moved[1]}.'
+        if provider in core.ADAPTERS and core.native_executable(provider,h.home):
+            return f'{name} staat op deze computer, maar is nog niet geopend. Open {name} één keer en start AgentHub opnieuw.'
+    except (OSError,ValueError,TypeError,RuntimeError,core.HubError):
+        return f'AgentHub kan de mappen van {name} niet lezen.'
+    return None
+
+
+def _unique(items):
+    result={}
+    for key,value in items:
+        if key in result:
+            raise ValueError('duplicate provider connection key')
+        result[key]=value
+    return result
+
+
+def _state(data):
+    path=core.safe_path(data,STATE)
+    if not path.exists():
+        return {}
+    if not regular(path) or path.stat().st_size>8192:
+        raise ValueError('invalid provider connections file')
+    raw=core.read_file(path)
+    state=json.loads(raw,object_pairs_hook=_unique)
+    if (not isinstance(state,dict) or not set(state)<=set(PROVIDERS) or
+        any(not isinstance(value,str) or len(value)!=64 or any(c not in '0123456789abcdef' for c in value) for value in state.values())):
+        raise ValueError('invalid provider connections file')
+    return state
+
+
+def status(data,h):
+    try:
+        saved=_state(data)
+        unavailable=False
+    except (OSError,ValueError,TypeError,RuntimeError,core.HubError):
+        saved={}
+        unavailable=True
+    active=set(core.load(h.config)['platforms'])
+    result={}
+    for provider in PROVIDERS:
+        enabled=provider not in core.ADAPTERS or provider in active
+        identity=evidence(h,provider) if enabled and not unavailable else None
+        if identity or not enabled:
+            why=None
+        elif unavailable:
+            why=(f'AgentHub kan niet lezen welke apps je hebt toegestaan. Hernoem {data/STATE} en start AgentHub '
+                 'opnieuw; daarna sta je je apps opnieuw toe.') if _here(h,provider) else None
+        else:
+            why=problem(h,provider)
+        result[provider]={'connected':bool(identity and saved.get(provider)==identity),
+                          'can_connect':bool(identity),'unavailable':unavailable,
+                          'configured':provider in saved,'enabled':enabled,'problem':why}
+    return result
+
+
+def require(data,h,providers):
+    selected=set(providers)
+    if not selected:
+        return
+    statuses=status(data,h)
+    core.require(selected<=set(statuses),'Onbekende AI-app.')
+    if any(not statuses[provider]['connected'] for provider in selected):
+        missing=', '.join(desktop_skills.PROFILES[p][0] for p in PROVIDERS if p in selected and not statuses[p]['connected'])
+        raise core.HubError('Koppel eerst deze AI-app in AgentHub: '+missing+'. Er is niets gewijzigd.')
+
+
+def set_connection(data,h,provider,connect,confirmed):
+    core.require(confirmed is True and provider in PROVIDERS and type(connect) is bool,
+                 'Bevestig de wijziging voor één AI-app.')
+    try:
+        state=_state(data)
+    except (OSError,ValueError,RuntimeError,core.HubError) as error:
+        raise core.HubError('De opgeslagen koppelingen zijn onleesbaar. Er is niets gewijzigd.') from error
+    if connect:
+        settings=status(data,h)[provider]
+        identity=evidence(h,provider) if settings['can_connect'] else None
+        core.require(identity,'Geen ondersteund lokaal profiel gevonden. Open de AI-app op dit apparaat en vernieuw.')
+        state[provider]=identity
+    else:
+        state.pop(provider,None)
+    core.save(core.safe_path(data,STATE),state)
+    return status(data,h)[provider]

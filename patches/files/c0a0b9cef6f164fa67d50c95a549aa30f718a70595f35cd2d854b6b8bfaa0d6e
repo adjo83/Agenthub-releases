@@ -1,0 +1,467 @@
+from unittest.mock import patch
+import datetime
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import install as core
+import routing
+
+
+class Hub:
+    def __init__(self, base):
+        self.home = base / 'home'; self.home.mkdir()
+        self.state = base / 'state'; self.state.mkdir()
+
+
+# The one text for every app that AgentHub 4.1.0 wrote.
+OLD_ROUTING = (
+    'Skills kiezen: kijk bij elke nieuwe taak eerst welke beschikbare skill past. Past de beschrijving '
+    'van een skill bij de taak, gebruik hem dan ook als de gebruiker hem niet noemt: open eerst de volledige '
+    'SKILL.md en volg die. Passen er meerdere, kies de meest specifieke; combineer skills alleen als de taak '
+    'ze echt allebei nodig heeft. Past er geen, werk dan gewoon zonder skill.\n'
+    'Plugins en tools: gebruik een geïnstalleerde plugin, MCP-server of tool alleen wanneer de taak erom vraagt.\n'
+    'Tokens besparen: lees bestanden gericht in plaats van volledig, hergebruik eerdere resultaten, herhaal geen '
+    'uitvoer die al in het gesprek staat en houd antwoorden beknopt.'
+)
+
+
+class RoutingTests(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup)
+        self.h = Hub(Path(t.name))
+
+    def file(self, agent):
+        return self.h.home / routing.FILES[agent]
+
+    def test_turning_on_and_off_keeps_the_users_own_text(self):
+        f = self.file('claude'); f.parent.mkdir(parents=True)
+        f.write_bytes(b'# Mijn regels\nAltijd Nederlands.\n')
+        self.assertEqual(routing.status(self.h, 'claude')['enabled'], False)
+        on = routing.set_enabled(self.h, 'claude', True, True)
+        self.assertTrue(on['enabled'] and on['current'])
+        data = f.read_bytes()
+        self.assertTrue(data.startswith(b'# Mijn regels\nAltijd Nederlands.\n'))
+        self.assertIn('Skills kiezen'.encode(), data); self.assertIn('Tokens besparen'.encode(), data)
+        routing.set_enabled(self.h, 'claude', True, True)  # Again: no second block.
+        self.assertEqual(f.read_bytes().count(routing.BEGIN), 1)
+        routing.set_enabled(self.h, 'claude', False, True)
+        self.assertEqual(f.read_bytes(), b'# Mijn regels\nAltijd Nederlands.\n')
+        self.assertTrue(list((self.h.state / 'routing-backups').iterdir()))
+
+    def test_an_older_block_is_replaced_not_duplicated(self):
+        f = self.file('codex'); f.parent.mkdir(parents=True)
+        f.write_bytes(b'- eigen regel\n\n<!-- AGENTHUB:BEGIN -->\noude tekst\n<!-- AGENTHUB:END -->\n')
+        s = routing.status(self.h, 'codex')
+        self.assertTrue(s['enabled']); self.assertFalse(s['current'])
+        routing.set_enabled(self.h, 'codex', True, True)
+        data = f.read_bytes()
+        self.assertNotIn(b'oude tekst', data); self.assertEqual(data.count(routing.BEGIN), 1)
+        self.assertTrue(data.startswith(b'- eigen regel\n'))
+
+    def test_antigravity_gets_its_own_rule_file_with_frontmatter(self):
+        routing.set_enabled(self.h, 'antigravity', True, True)
+        self.assertTrue(self.file('antigravity').read_bytes().startswith(routing.OWN_FILE['antigravity']+b'<!-- AGENTHUB:BEGIN -->'))
+        routing.set_enabled(self.h, 'antigravity', False, True)
+        self.assertFalse(self.file('antigravity').exists())
+
+    def test_damaged_block_or_missing_confirmation_changes_nothing(self):
+        f = self.file('claude'); f.parent.mkdir(parents=True)
+        bad = b'x\n<!-- AGENTHUB:END -->\n<!-- AGENTHUB:BEGIN -->\n'
+        f.write_bytes(bad)
+        with self.assertRaises(core.HubError): routing.set_enabled(self.h, 'claude', True, True)
+        self.assertEqual(f.read_bytes(), bad)
+        with self.assertRaises(core.HubError): routing.set_enabled(self.h, 'codex', True, False)
+        self.assertFalse(self.file('codex').exists())
+
+    def test_codex_override_file_gets_the_block_because_codex_then_ignores_agents_md(self):
+        plain = self.file('codex'); plain.parent.mkdir(parents=True); plain.write_bytes(b'gewoon\n')
+        override = self.h.home / '.codex/AGENTS.override.md'; override.write_bytes(b'voorrang\n')
+        s = routing.set_enabled(self.h, 'codex', True, True)
+        self.assertEqual(s['file'], '~/.codex/AGENTS.override.md')
+        self.assertTrue(override.read_bytes().startswith(b'voorrang\n'))
+        self.assertIn(routing.BEGIN, override.read_bytes())
+        self.assertEqual(plain.read_bytes(), b'gewoon\n')
+
+    def test_a_moved_claude_folder_gets_the_block_there(self):
+        moved = self.h.home.parent / 'claude-werk'
+        self.h.env = {'CLAUDE_CONFIG_DIR': str(moved)}
+        s = routing.set_enabled(self.h, 'claude', True, True)
+        self.assertIn(routing.BEGIN, (moved / 'CLAUDE.md').read_bytes())
+        self.assertFalse(self.file('claude').exists())
+        self.assertEqual(s['file'], str(moved / 'CLAUDE.md'))
+
+    def test_junie_gets_the_block_in_its_global_guidelines(self):
+        f = self.h.home / '.junie/AGENTS.md'; f.parent.mkdir(parents=True); f.write_bytes(b'# Mijn Junie\n')
+        routing.set_enabled(self.h, 'junie', True, True)
+        self.assertTrue(f.read_bytes().startswith(b'# Mijn Junie\n'))
+        self.assertIn(routing.BEGIN, f.read_bytes())
+        routing.set_enabled(self.h, 'junie', False, True)
+        self.assertEqual(f.read_bytes(), b'# Mijn Junie\n')
+
+    def test_grok_reads_the_claude_block_so_nothing_is_written_twice(self):
+        routing.set_enabled(self.h, 'claude', True, True)
+        s = routing.status(self.h, 'grok-desktop')
+        self.assertEqual((s['via'], s['enabled']), ('claude', True))
+        routing.set_enabled(self.h, 'grok-desktop', True, True)
+        self.assertFalse((self.h.home / '.grok').exists())
+
+    def test_an_old_own_grok_file_is_cleaned_up_once_claude_carries_the_block(self):
+        routing.set_enabled(self.h, 'grok-desktop', True, True)
+        routing.set_enabled(self.h, 'claude', True, True)
+        s = routing.status(self.h, 'grok-desktop')
+        self.assertEqual(s['via'], 'claude'); self.assertFalse(s['current'])
+        self.assertTrue(routing.set_enabled(self.h, 'grok-desktop', True, True)['current'])
+        self.assertFalse((self.h.home / '.grok/rules/agenthub.md').exists())
+
+    def test_grok_without_the_claude_block_gets_its_own_rule_file(self):
+        s = routing.set_enabled(self.h, 'grok-desktop', True, True)
+        own = self.h.home / '.grok/rules/agenthub.md'
+        self.assertIsNone(s['via']); self.assertTrue(s['enabled'])
+        self.assertTrue(own.read_bytes().startswith(routing.BEGIN))
+        routing.set_enabled(self.h, 'grok-desktop', False, True)
+        self.assertFalse(own.exists())
+
+    def test_grok_that_stopped_reading_claude_gets_its_own_file(self):
+        routing.set_enabled(self.h, 'claude', True, True)
+        cfg = self.h.home / '.grok/config.toml'; cfg.parent.mkdir(parents=True)
+        cfg.write_bytes(b'[compat.claude]\nrules = true\n')
+        self.assertEqual(routing.status(self.h, 'grok-desktop')['via'], 'claude')  # no agents key: still reads
+        cfg.write_bytes(b'[compat.claude]\nagents = false\n')
+        self.assertIsNone(routing.status(self.h, 'grok-desktop')['via'])
+        cfg.unlink()
+        self.h.env = {'GROK_CLAUDE_AGENTS_ENABLED': 'false'}
+        self.assertIsNone(routing.status(self.h, 'grok-desktop')['via'])
+        routing.set_enabled(self.h, 'grok-desktop', True, True)
+        self.assertTrue((self.h.home / '.grok/rules/agenthub.md').exists())
+
+    def test_muse_without_any_rules_gets_its_own_agents_md(self):
+        s = routing.set_enabled(self.h, 'muse', True, True)
+        self.assertEqual(s['file'], '~/.config/muse/AGENTS.md')
+        self.assertIn(routing.BEGIN, (self.h.home / '.config/muse/AGENTS.md').read_bytes())
+
+    def test_muse_reads_the_claude_block_when_it_has_no_own_file(self):
+        routing.set_enabled(self.h, 'claude', True, True)
+        s = routing.status(self.h, 'muse')
+        self.assertEqual((s['via'], s['enabled']), ('claude', True))
+        routing.set_enabled(self.h, 'muse', True, True)
+        self.assertFalse((self.h.home / '.config/muse').exists())
+
+    def test_muse_reads_the_codex_block_when_there_is_no_claude_file(self):
+        routing.set_enabled(self.h, 'codex', True, True)
+        self.assertEqual(routing.status(self.h, 'muse')['via'], 'codex')
+
+    def test_muse_is_not_cut_off_from_the_users_own_claude_rules(self):
+        own = self.file('claude'); own.parent.mkdir(parents=True); own.write_bytes(b'Mijn regels\n')
+        s = routing.status(self.h, 'muse')
+        self.assertIsNone(s['via']); self.assertIn('Claude Code', s['blocked'])
+        with self.assertRaises(core.HubError):
+            routing.set_enabled(self.h, 'muse', True, True)
+        self.assertFalse((self.h.home / '.config/muse').exists())
+        self.assertEqual(own.read_bytes(), b'Mijn regels\n')
+
+    def test_muse_own_files_get_the_block_even_when_empty(self):
+        folder = self.h.home / '.config/muse'; folder.mkdir(parents=True)
+        (folder / 'CLAUDE.md').write_bytes(b'muse claude\n')
+        routing.set_enabled(self.h, 'muse', True, True)
+        self.assertIn(routing.BEGIN, (folder / 'CLAUDE.md').read_bytes())
+        (folder / 'AGENTS.md').write_bytes(b'')
+        routing.set_enabled(self.h, 'muse', True, True)
+        self.assertIn(routing.BEGIN, (folder / 'AGENTS.md').read_bytes())
+
+    def test_custom_instructions_skip_apps_that_read_them_elsewhere(self):
+        routing.set_enabled(self.h, 'claude', True, True)
+        out = routing.set_custom(self.h, 'Kort.', list(routing.APPS), True)
+        self.assertEqual(out['apps']['grok-desktop']['via'], 'claude')
+        self.assertFalse((self.h.home / '.grok').exists())
+        self.assertFalse((self.h.home / '.config/muse').exists())
+
+
+class ReviewFixTests(unittest.TestCase):
+    """Grok and Muse read ~/.claude/CLAUDE.md and ~/.codex/AGENTS.md as they are in the home folder."""
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup)
+        self.h = Hub(Path(t.name))
+        self.literal = self.h.home / '.claude/CLAUDE.md'
+
+    def move_claude(self):
+        moved = self.h.home.parent / 'claude-werk'
+        self.h.env = {'CLAUDE_CONFIG_DIR': str(moved)}
+        return moved
+
+    def test_grok_is_not_via_claude_when_claude_writes_a_moved_file(self):
+        self.move_claude()
+        routing.set_enabled(self.h, 'claude', True, True)
+        self.assertIsNone(routing.status(self.h, 'grok-desktop')['via'])
+        routing.set_enabled(self.h, 'grok-desktop', True, True)
+        self.assertTrue((self.h.home / '.grok/rules/agenthub.md').exists())
+
+    def test_muse_writes_into_the_claude_file_it_reads_when_claude_moved_away(self):
+        moved = self.move_claude()
+        self.literal.parent.mkdir(parents=True); self.literal.write_bytes(b'Oude regels\n')
+        routing.set_enabled(self.h, 'claude', True, True)
+        s = routing.status(self.h, 'muse')
+        self.assertIsNone(s['blocked']); self.assertIsNone(s['via']); self.assertEqual(s['file'], '~/.claude/CLAUDE.md')
+        routing.set_enabled(self.h, 'muse', True, True)
+        self.assertTrue(self.literal.read_bytes().startswith(b'Oude regels\n'))
+        self.assertIn(routing.BEGIN, self.literal.read_bytes())
+        self.assertEqual((moved / 'CLAUDE.md').read_bytes().count(routing.BEGIN), 1)
+
+    def test_muse_writes_into_codex_agents_md_when_codex_uses_its_override(self):
+        plain = self.h.home / '.codex/AGENTS.md'; plain.parent.mkdir(parents=True); plain.write_bytes(b'codex\n')
+        override = self.h.home / '.codex/AGENTS.override.md'; override.write_bytes(b'voorrang\n')
+        routing.set_enabled(self.h, 'codex', True, True)
+        self.assertIsNone(routing.status(self.h, 'muse')['blocked'])
+        routing.set_enabled(self.h, 'muse', True, True)
+        self.assertIn(routing.BEGIN, plain.read_bytes())
+        self.assertEqual(override.read_bytes().count(routing.BEGIN), 1)
+
+    def test_custom_instructions_alone_do_not_make_grok_read_through_claude(self):
+        routing.set_enabled(self.h, 'grok-desktop', True, True)
+        routing.set_custom(self.h, 'Kort.', ['claude', 'grok-desktop'], True)
+        s = routing.status(self.h, 'grok-desktop')
+        self.assertIsNone(s['via']); self.assertTrue(s['enabled']); self.assertTrue(s['current'])
+        self.assertIn(b'Kort.', (self.h.home / '.grok/rules/agenthub.md').read_bytes())
+
+    def test_instructions_are_not_reported_as_saved_where_they_did_not_go(self):
+        self.literal.parent.mkdir(parents=True); self.literal.write_bytes(b'Mijn regels\n')
+        out = routing.set_custom(self.h, 'Kort.', ['muse'], True)
+        self.assertIn('muse', out['skipped'])
+        self.literal.write_bytes(b'')
+        routing.set_enabled(self.h, 'claude', True, True)
+        out = routing.set_custom(self.h, 'Langer.', ['muse'], True)
+        self.assertIn('Claude Code', out['skipped']['muse'])
+        out = routing.set_custom(self.h, 'Langer.', ['claude', 'muse'], True)
+        self.assertNotIn('muse', out['skipped'])
+
+
+class PerAppTests(unittest.TestCase):
+    """Each app gets the rules its maker's documentation asks for."""
+    def body(self, agent):
+        return routing.text(agent).decode('utf-8')
+
+    def test_codex_is_told_that_it_may_see_only_skill_names(self):
+        # Codex 0.176 and newer lists skills without their descriptions.
+        self.assertIn('alleen de namen', self.body('codex'))
+        self.assertIn('bovenin SKILL.md', self.body('codex'))
+
+    def test_antigravity_reads_long_skills_to_the_end(self):
+        self.assertIn('800 regels', self.body('antigravity'))
+        self.assertNotIn('800 regels', self.body('claude'))
+
+    def test_claude_says_what_to_keep_when_it_compacts(self):
+        self.assertIn('## Compact instructions', self.body('claude'))
+        for other in ('codex', 'antigravity', 'junie'):
+            self.assertNotIn('Compact instructions', self.body(other))
+
+    def test_every_app_gets_all_parts_as_short_markdown(self):
+        for agent in routing.APPS:
+            titles = [r['title'] for r in routing.rules(agent)]
+            self.assertEqual(titles[:4], ['Werkwijze', 'Skills kiezen', 'Plugins en tools', 'Tokens besparen'], agent)
+            self.assertIn(core.POLICY_BASELINE, self.body(agent))
+            self.assertLess(len(self.body(agent).splitlines()), 40)  # Claude Code's advice: under 200 for the whole file.
+
+    def test_antigravity_rule_has_a_description_for_when_the_rules_budget_is_full(self):
+        self.assertIn(b'\ndescription: ', routing.OWN_FILE['antigravity'])
+
+
+class AutomaticTests(unittest.TestCase):
+    """With AgentHub, routing and token saving are on by themselves; off stays off."""
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup)
+        self.h = Hub(Path(t.name))
+
+    def file(self, agent):
+        return self.h.home / routing.FILES[agent]
+
+    def old_block(self, extra=b''):
+        old = (core.POLICY_BASELINE + '\n' + OLD_ROUTING).encode()
+        return b'- eigen\n\n' + routing.BEGIN + b'\n' + old + extra + b'\n' + routing.END + b'\n'
+
+    def test_allowed_apps_get_their_rules_and_the_users_text_stays(self):
+        f = self.file('claude'); f.parent.mkdir(parents=True); f.write_bytes(b'# Eigen\n')
+        out = routing.auto(self.h, ['muse', 'codex', 'claude'], True)
+        self.assertEqual(out['on'], ['claude', 'codex'])  # Muse reads Claude Code's file.
+        self.assertTrue(f.read_bytes().startswith(b'# Eigen\n'))
+        self.assertIn(routing.text('codex'), self.file('codex').read_bytes())
+        self.assertFalse(self.file('muse').exists()); self.assertFalse(self.file('junie').exists())
+        self.assertEqual(routing.auto(self.h, ['muse', 'codex', 'claude'], True)['on'], [])
+
+    def test_off_stays_off_until_the_user_turns_it_on(self):
+        routing.auto(self.h, ['codex'], True)
+        routing.set_enabled(self.h, 'codex', False, True)
+        self.assertEqual(routing.auto(self.h, ['codex'], True)['on'], [])
+        self.assertFalse(routing.status(self.h, 'codex')['enabled'])
+        routing.set_enabled(self.h, 'codex', True, True)
+        self.file('codex').unlink()
+        self.assertEqual(routing.auto(self.h, ['codex'], True)['on'], ['codex'])
+
+    def test_a_block_agenthub_wrote_is_updated_by_itself_with_a_copy(self):
+        f = self.file('codex'); f.parent.mkdir(parents=True)
+        f.write_bytes(self.old_block())
+        self.assertEqual(routing.auto(self.h, ['codex'], True)['updated'], ['codex'])
+        data = f.read_bytes()
+        self.assertTrue(data.startswith(b'- eigen\n')); self.assertIn(routing.text('codex'), data)
+        self.assertEqual(data.count(routing.BEGIN), 1); self.assertTrue(routing.backups(self.h, 'codex'))
+
+    def test_a_block_someone_changed_is_left_for_the_user(self):
+        f = self.file('codex'); f.parent.mkdir(parents=True)
+        for changed in (self.old_block(b'\nmijn eigen toevoeging'), b'<!-- AGENTHUB:BEGIN -->\noude tekst\n<!-- AGENTHUB:END -->\n'):
+            f.write_bytes(changed)
+            out = routing.auto(self.h, ['codex'], True)
+            self.assertEqual((out['on'], out['updated']), ([], []))
+            self.assertEqual(f.read_bytes(), changed)
+
+    def test_a_later_text_replaces_the_one_agenthub_wrote(self):
+        routing.auto(self.h, ['codex'], True)
+        with patch.object(routing, 'text', lambda agent: b'nieuwere regels'):
+            self.assertEqual(routing.auto(self.h, ['codex'], True)['updated'], ['codex'])
+        self.assertIn(b'nieuwere regels', self.file('codex').read_bytes())
+
+    def test_old_antigravity_file_is_updated_with_its_new_header(self):
+        f = self.file('antigravity'); f.parent.mkdir(parents=True)
+        f.write_bytes(b'---\ntrigger: always_on\n---\n' + self.old_block()[len(b'- eigen\n\n'):])
+        self.assertEqual(routing.auto(self.h, ['antigravity'], True)['updated'], ['antigravity'])
+        self.assertTrue(f.read_bytes().startswith(routing.OWN_FILE['antigravity'] + routing.BEGIN))
+
+    def test_restoring_a_copy_without_rules_counts_as_off(self):
+        f = self.file('codex'); f.parent.mkdir(parents=True); f.write_bytes(b'mijn tekst\n')
+        routing.auto(self.h, ['codex'], True)
+        routing.restore(self.h, 'codex', routing.backups(self.h, 'codex')[0]['name'], True)
+        routing.auto(self.h, ['codex'], True)
+        self.assertEqual(f.read_bytes(), b'mijn tekst\n')
+
+    def test_one_unreadable_file_does_not_stop_the_other_apps(self):
+        f = self.file('claude'); f.parent.mkdir(parents=True); f.write_bytes(b'<!-- AGENTHUB:END -->')
+        out = routing.auto(self.h, ['claude', 'codex'], True)
+        self.assertEqual(out['on'], ['codex']); self.assertEqual(f.read_bytes(), b'<!-- AGENTHUB:END -->')
+
+    def test_a_damaged_choice_file_changes_nothing(self):
+        (self.h.state / routing.AUTO_FILE).write_bytes(b'{kapot')
+        self.assertEqual(routing.auto(self.h, ['codex'], True)['on'], [])
+        self.assertFalse(self.file('codex').exists())
+
+    def test_needs_confirmation(self):
+        with self.assertRaises(core.HubError): routing.auto(self.h, ['codex'], False)
+        self.assertFalse(self.file('codex').exists())
+
+
+class CodexOverrideTests(unittest.TestCase):
+    def test_an_empty_codex_override_is_skipped_like_codex_does(self):
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup)
+        h = Hub(Path(t.name))
+        plain = h.home / '.codex/AGENTS.md'; plain.parent.mkdir(parents=True); plain.write_bytes(b'Mijn regels\n')
+        override = h.home / '.codex/AGENTS.override.md'; override.write_bytes(' \u00a0\u3000\n'.encode())
+        self.assertEqual(routing.status(h, 'codex')['file'], '~/.codex/AGENTS.md')
+        routing.set_enabled(h, 'codex', True, True)
+        self.assertIn(routing.BEGIN, plain.read_bytes())
+        self.assertEqual(override.read_bytes(), ' \u00a0\u3000\n'.encode())
+
+
+class CustomInstructionTests(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup)
+        self.h = Hub(Path(t.name))
+
+    def file(self, agent):
+        return self.h.home / routing.FILES[agent]
+
+    def test_custom_instructions_in_block(self):
+        f = self.file('claude'); f.parent.mkdir(parents=True); f.write_bytes(b'# Eigen\n')
+        routing.set_enabled(self.h, 'claude', True, True)
+        out = routing.set_custom(self.h, 'Schrijf altijd in het Nederlands.', ['claude', 'codex'], True)
+        self.assertEqual(routing.get_custom(self.h), 'Schrijf altijd in het Nederlands.')
+        data = f.read_bytes()
+        self.assertTrue(data.startswith(b'# Eigen\n'))
+        self.assertLess(data.index('Skills kiezen'.encode()), data.index(b'Schrijf altijd in het Nederlands.'))
+        self.assertEqual(data.count(routing.BEGIN), 1)
+        # Codex had no block: it gets only the instructions, without routing.
+        codex = self.file('codex').read_bytes()
+        self.assertIn(b'Schrijf altijd in het Nederlands.', codex)
+        self.assertNotIn('Skills kiezen'.encode(), codex)
+        s = routing.status(self.h, 'codex')
+        self.assertFalse(s['enabled']); self.assertTrue(s['custom']); self.assertTrue(s['current'])
+        self.assertEqual(out['apps']['claude']['custom'], True)
+        # Routing off keeps the instructions; instructions empty with routing off removes the block.
+        routing.set_enabled(self.h, 'claude', False, True)
+        self.assertIn(b'Schrijf altijd', f.read_bytes()); self.assertNotIn('Skills kiezen'.encode(), f.read_bytes())
+        routing.set_custom(self.h, '', ['claude', 'codex'], True)
+        self.assertEqual(f.read_bytes(), b'# Eigen\n')
+        self.assertEqual(self.file('codex').read_bytes(), b'')
+
+    def test_custom_skips_outdated_block(self):
+        f = self.file('codex'); f.parent.mkdir(parents=True)
+        old = b'- eigen\n\n<!-- AGENTHUB:BEGIN -->\noude tekst\n<!-- AGENTHUB:END -->\n'
+        f.write_bytes(old)
+        self.assertTrue(routing.status(self.h, 'codex')['outdated'])
+        out = routing.set_custom(self.h, 'Nieuw', ['codex'], True)
+        self.assertEqual(f.read_bytes(), old)
+        self.assertIn('Werk', out['skipped']['codex'])
+        # The click on "Werk bij" brings the current routing and the instructions.
+        routing.set_enabled(self.h, 'codex', True, True)
+        data = f.read_bytes()
+        self.assertNotIn(b'oude tekst', data); self.assertIn(b'Nieuw', data)
+        self.assertFalse(routing.status(self.h, 'codex')['outdated'])
+
+    def test_one_damaged_file_does_not_stop_the_others(self):
+        bad = self.file('antigravity'); bad.parent.mkdir(parents=True); bad.write_bytes(b'eigen regels\n')
+        out = routing.set_custom(self.h, 'Kort.', ['antigravity', 'claude'], True)
+        self.assertIn('antigravity', out['skipped'])
+        self.assertEqual(bad.read_bytes(), b'eigen regels\n')
+        self.assertIn(b'Kort.', self.file('claude').read_bytes())
+
+    def test_custom_rejects_markers_and_too_long(self):
+        for bad in ('a <!-- AGENTHUB:END --> b', '<!-- AGENTHUB:BEGIN -->', 'x' * 4001, 'a\x00b', 3):
+            with self.subTest(bad=bad), self.assertRaises(core.HubError):
+                routing.set_custom(self.h, bad, ['claude'], True)
+        with self.assertRaises(core.HubError):
+            routing.set_custom(self.h, 'ok', ['claude'], False)
+        self.assertFalse(self.file('claude').exists())
+        self.assertEqual(routing.get_custom(self.h), '')
+
+    def test_preview_shows_text_without_writing(self):
+        routing.set_custom(self.h, 'Kort antwoorden.', [], True)
+        out = routing.preview(self.h, 'claude')
+        self.assertIn('Skills kiezen', out['text']); self.assertIn('Kort antwoorden.', out['text'])
+        self.assertEqual(out['file'], '~/.claude/CLAUDE.md')
+        self.assertFalse(self.file('claude').exists())
+
+    def test_two_backups_in_one_clock_tick_both_stay(self):
+        # Windows' clock can give the same microsecond twice: a second backup must not replace the first.
+        class Still(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None): return cls(2026, 12, 21, 10, 0, 0, 5)
+        with patch.object(routing, 'datetime', Still):
+            routing._backup(self.h, 'claude', b'een')
+            routing._backup(self.h, 'claude', b'twee')
+        rows = routing.backups(self.h, 'claude')
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({(self.h.state / 'routing-backups' / r['name']).read_bytes() for r in rows}, {b'een', b'twee'})
+        # The newest is listed first, as before.
+        self.assertEqual((self.h.state / 'routing-backups' / rows[0]['name']).read_bytes(), b'twee')
+
+    def test_backups_list_and_restore_backs_up_first(self):
+        f = self.file('claude'); f.parent.mkdir(parents=True); f.write_bytes(b'versie 1\n')
+        routing.set_enabled(self.h, 'claude', True, True)
+        rows = routing.backups(self.h, 'claude')
+        self.assertEqual(len(rows), 1)
+        f.write_bytes(f.read_bytes() + b'handwerk\n')
+        routing.restore(self.h, 'claude', rows[0]['name'], True)
+        self.assertEqual(f.read_bytes(), b'versie 1\n')
+        after = routing.backups(self.h, 'claude')
+        self.assertEqual(len(after), 2)
+        self.assertIn(b'handwerk', (self.h.state / 'routing-backups' / after[0]['name']).read_bytes())
+        for bad in ('../x.md', 'codex-20260101-000000.md', 'nope'):
+            with self.subTest(bad=bad), self.assertRaises(core.HubError):
+                routing.restore(self.h, 'claude', bad, True)
+        with self.assertRaises(core.HubError):
+            routing.restore(self.h, 'claude', after[1]['name'], False)
+        for n in range(8):
+            routing.set_enabled(self.h, 'claude', n % 2 == 0, True)
+        self.assertEqual(len(routing.backups(self.h, 'claude')), 5)
+
+
+if __name__ == '__main__':
+    unittest.main()

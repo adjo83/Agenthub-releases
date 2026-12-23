@@ -1,0 +1,28 @@
+import io, sys, tarfile, tempfile, unittest
+from pathlib import Path
+from unittest.mock import patch
+# In source checkout, not installed runtime.
+sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'scripts'))
+import prepare_runtime as p
+
+@unittest.skipIf(sys.version_info<(3,12),'Runtime archive build requires Python 3.12+')
+class RuntimePackagingTests(unittest.TestCase):
+    def archive(self,root,name,kind=tarfile.REGTYPE,link=''):
+        f=root/'archive.tar.gz'
+        with tarfile.open(f,'w:gz') as t:
+            info=tarfile.TarInfo(name); info.type=kind; info.linkname=link
+            if kind==tarfile.REGTYPE: info.size=5; t.addfile(info,io.BytesIO(b'hello'))
+            else: t.addfile(info)
+        return f
+    def test_allowed_runtime_tree(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); dest=root/'dest';dest.mkdir(); out=p.unpack(self.archive(root,'python/lib/fixture.txt'),dest); self.assertEqual((out/'lib/fixture.txt').read_bytes(),b'hello')
+    def test_traversal_and_special_entries_rejected(self):
+        for name,kind,link in [('python/../../outside',tarfile.REGTYPE,''),('/absolute',tarfile.REGTYPE,''),('python/evil',tarfile.FIFOTYPE,''),('python/link',tarfile.SYMTYPE,'../../outside')]:
+            with tempfile.TemporaryDirectory() as d:
+                root=Path(d); dest=root/'dest';dest.mkdir()
+                with self.assertRaises((ValueError,tarfile.TarError,OSError)): p.unpack(self.archive(root,name,kind,link),dest)
+                self.assertFalse((root/'outside').exists())
+    def test_runtime_pins_have_distinct_sha256(self):
+        import json,re
+        lock=json.loads(p.LOCK.read_text(encoding='utf-8')); self.assertEqual(len(lock['targets']),4); hashes=[r['sha256'] for r in lock['targets'].values()]; self.assertEqual(len(set(hashes)),4); self.assertTrue(all(re.fullmatch('[a-f0-9]{64}',x) for x in hashes))

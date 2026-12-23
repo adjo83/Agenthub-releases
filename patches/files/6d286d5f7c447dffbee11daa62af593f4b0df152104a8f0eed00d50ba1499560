@@ -1,0 +1,58 @@
+# AgentHub-beheerengine
+
+De beheerengine bestaat uit Python 3.10+ zonder extra pakketten. Ze bestaat uit twee delen:
+
+- `bridge.py` is de verbinding met de desktopapp en kent alleen de acties die de app gebruikt.
+- `install.py` is het opdrachtregelprogramma voor wie AgentHub vanuit een terminal of een AI-agent wil gebruiken. Zonder opdracht opent het een Nederlandstalig terminalmenu.
+
+Gebruik met de desktopapp altijd dezelfde werkmap. Die staat in de appgegevens, bijvoorbeeld `%LOCALAPPDATA%\nl.agenthub.desktop\workspace` op Windows:
+
+```sh
+python install.py --workspace "<werkmap>" verify --agents codex
+```
+
+## Instructies en skills plaatsen
+
+```sh
+python install.py setup [--agents codex claude antigravity]
+python install.py verify [--agents ...]
+python install.py plan [--agents ...]
+```
+
+`setup` plaatst de centrale instructies uit `instructions/` en de toegewezen skills in de AI-apps. Daarna controleert het de bestanden en de versie van de CLI. Herhalen is veilig. Niet-beheerde tekst en bestanden blijven intact. Wijzigt iemand een beheerd bestand, dan stopt de opdracht.
+
+Bij `verify` betekent exitcode 2 dat de installatie onvolledig is. `files-and-cli-ready` bewijst alleen dat de bestanden en de CLI-versie kloppen. Of de AI-app de skill echt laadt, controleer je in een nieuwe sessie.
+
+| Agent | Instructies | Skills |
+|---|---|---|
+| Codex | `~/.codex/AGENTS.md` | `~/.agents/skills` |
+| Claude Code | `~/.claude/CLAUDE.md` | `~/.claude/skills` |
+| Antigravity | `~/.gemini/config/rules/agenthub.md` | `~/.gemini/config/skills` |
+
+## Terugdraaien
+
+```sh
+python install.py reset --agents codex             # toont wat er verdwijnt
+python install.py reset --agents codex --confirm   # verwijdert alleen wat AgentHub plaatste
+python install.py rollback                         # draait de laatste wijziging terug
+python install.py recover                          # herstelt een onderbroken wijziging
+```
+
+Dit is niet de reset uit de desktopapp. Die zet een hele AI-app terug.
+
+## De catalogus
+
+`manifest.json` bevat de registraties en `library/` de gedownloade versies. Een nieuwe werkmap begint leeg. Versies tot en met 3.8 hadden een ingebouwde catalogus met 167 suggesties. De app verwijdert die uit een bestaande werkmap, behalve de skills die in een AI-app staan. De belangrijkste opdrachten:
+
+| Opdracht | Wat het doet |
+|---|---|
+| `list`, `inventory`, `find <zoekterm> --agent codex` | Registraties bekijken en zoeken. |
+| `search-online <zoekterm>` | Zoeken op GitHub. Opties: `--min-stars`, `--days`, `--license`, `--owner`, `--topic`, `--sort` en `--quick`. |
+| `discover-repo <eigenaar/repository>` | De skills van één repository bekijken. |
+| `fetch`, `review`, `approve`, `set`, `add`, `restore-pin`, `prepare-core`, `prepare-all` | Bronnen ophalen, beoordelen, goedkeuren en toewijzen. |
+
+`python install.py <opdracht> --help` toont alle opties.
+
+De desktopapp installeert skills van GitHub via de store. Daarbij zet ze alleen een registratie in dezelfde werkmap.
+
+`release-check --agent <agent>` geeft vlak vóór een online publicatie de map van de NL/EU-releaseskill. Bij gewone ontwikkeling wordt die skill nooit geladen.

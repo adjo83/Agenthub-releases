@@ -1,0 +1,566 @@
+{
+  "version": 1,
+  "skills": [
+    {
+      "id": "accessible-webgl",
+      "query": [
+        [
+          "accessibility",
+          "a11y",
+          "keyboard navigation",
+          "toetsenbord",
+          "schermlezer",
+          "screen reader",
+          "screenreader",
+          "screen readers",
+          "assistive technology"
+        ],
+        [
+          "webgl",
+          "three js",
+          "threejs",
+          "3d",
+          "3d viewer"
+        ]
+      ],
+      "document": [
+        [
+          "accessibility",
+          "a11y"
+        ],
+        [
+          "threejs",
+          "webgl",
+          "3d"
+        ]
+      ]
+    },
+    {
+      "id": "assets-for-realtime",
+      "query": [
+        [
+          "compress",
+          "shrink",
+          "reduce",
+          "optimize",
+          "optimization",
+          "comprimeer",
+          "verkleinen",
+          "verminder",
+          "zwaar",
+          "heavy",
+          "lighter",
+          "lightweight",
+          "decimate",
+          "simplify"
+        ],
+        [
+          "model",
+          "mesh",
+          "meshes",
+          "geometry",
+          "3d",
+          "gltf",
+          "glb",
+          "scene"
+        ]
+      ],
+      "document": [
+        [
+          "assets",
+          "asset",
+          "mesh",
+          "geometry"
+        ],
+        [
+          "optimization",
+          "performance",
+          "threejs",
+          "blender"
+        ]
+      ]
+    },
+    {
+      "id": "scroll-motion",
+      "query": [
+        [
+          "scroll",
+          "scrolling",
+          "scrolltrigger",
+          "swipe down",
+          "scrollen",
+          "scrollbeweging",
+          "scroll driven",
+          "scrolldriven"
+        ],
+        [
+          "animation",
+          "motion",
+          "animate",
+          "bewegen",
+          "animatie",
+          "3d",
+          "effect",
+          "timing"
+        ]
+      ],
+      "document": [
+        [
+          "scroll",
+          "scrolling",
+          "scrolltrigger"
+        ],
+        [
+          "animation",
+          "gsap",
+          "interaction"
+        ]
+      ]
+    },
+    {
+      "id": "mobile-cross-platform",
+      "query": [
+        [
+          "android"
+        ],
+        [
+          "ios",
+          "iphone"
+        ],
+        [
+          "app",
+          "application",
+          "mobile",
+          "mobiele app"
+        ]
+      ],
+      "document": [
+        [
+          "react native",
+          "expo",
+          "mobile"
+        ],
+        [
+          "native",
+          "cross platform",
+          "ios"
+        ]
+      ]
+    },
+    {
+      "id": "persistent-game-state",
+      "query": [
+        [
+          "checkpoint",
+          "save",
+          "restore",
+          "progress",
+          "bewaar",
+          "terugzetten",
+          "spelvoortgang",
+          "voortgang"
+        ],
+        [
+          "game",
+          "games",
+          "player",
+          "spel",
+          "speler",
+          "sessions",
+          "game state"
+        ]
+      ],
+      "document": [
+        [
+          "save",
+          "checkpoint",
+          "persistence"
+        ],
+        [
+          "game",
+          "unity",
+          "progress"
+        ]
+      ]
+    },
+    {
+      "id": "interactive-dialogue",
+      "query": [
+        [
+          "dialogue",
+          "conversation",
+          "chat",
+          "response",
+          "gesprek",
+          "gesprekken",
+          "antwoorden",
+          "conversatie",
+          "different responses",
+          "conversations",
+          "choices"
+        ],
+        [
+          "game",
+          "player",
+          "characters",
+          "npc",
+          "speler",
+          "spel",
+          "branching",
+          "branching conversation",
+          "vertakkende"
+        ]
+      ],
+      "document": [
+        [
+          "dialogue",
+          "conversation",
+          "npc"
+        ],
+        [
+          "game",
+          "unity",
+          "branching"
+        ]
+      ]
+    },
+    {
+      "id": "surface-appearance",
+      "query": [
+        [
+          "texture",
+          "textures",
+          "materiaal",
+          "material",
+          "metalen",
+          "reflective",
+          "glanzende",
+          "metallic",
+          "texturen"
+        ],
+        [
+          "3d",
+          "three js",
+          "threejs",
+          "mesh",
+          "object",
+          "oppervlak",
+          "scene",
+          "surface"
+        ]
+      ],
+      "document": [
+        [
+          "material",
+          "materials",
+          "textures",
+          "pbr"
+        ],
+        [
+          "threejs",
+          "blender",
+          "3d"
+        ]
+      ]
+    },
+    {
+      "id": "checks-on-change",
+      "query": [
+        [
+          "build",
+          "test",
+          "tests",
+          "automate",
+          "automation",
+          "testautomatisering",
+          "testen"
+        ],
+        [
+          "delivery",
+          "deployment",
+          "pull request",
+          "ci",
+          "release",
+          "uitrol",
+          "leveren",
+          "pipeline"
+        ]
+      ],
+      "document": [
+        [
+          "ci",
+          "cd",
+          "release",
+          "delivery",
+          "shipping"
+        ],
+        [
+          "automation",
+          "launch",
+          "deployment",
+          "build"
+        ]
+      ]
+    },
+    {
+      "id": "web-to-native",
+      "query": [
+        [
+          "web",
+          "website",
+          "browser"
+        ],
+        [
+          "native",
+          "mobiel",
+          "mobile",
+          "ios",
+          "android"
+        ],
+        [
+          "move",
+          "port",
+          "migrate",
+          "convert",
+          "overzetten",
+          "overstap",
+          "omzetten"
+        ]
+      ],
+      "document": [
+        [
+          "web"
+        ],
+        [
+          "native",
+          "expo"
+        ]
+      ]
+    },
+    {
+      "id": "distributed-observability",
+      "query": [
+        [
+          "latency",
+          "latentie",
+          "response time",
+          "runtime",
+          "distributed",
+          "gedistribueerde"
+        ],
+        [
+          "trace",
+          "traces",
+          "tracing",
+          "instrumentation",
+          "telemetry",
+          "metric",
+          "metrieken",
+          "metrics"
+        ]
+      ],
+      "document": [
+        [
+          "observability",
+          "instrumentation",
+          "monitoring",
+          "performance"
+        ]
+      ]
+    },
+    {
+      "id": "schema-transition",
+      "query": [
+        [
+          "schema",
+          "relational",
+          "relationele",
+          "database",
+          "data"
+        ],
+        [
+          "migration",
+          "migrate",
+          "switch",
+          "transition",
+          "overstap",
+          "migratie",
+          "migreren"
+        ]
+      ],
+      "document": [
+        [
+          "migration"
+        ],
+        [
+          "database",
+          "schema"
+        ]
+      ]
+    },
+    {
+      "id": "ui-consistency",
+      "query": [
+        [
+          "fonts",
+          "typography",
+          "layout",
+          "lettertypen",
+          "layouts",
+          "components",
+          "componenten"
+        ],
+        [
+          "consistent",
+          "tokens",
+          "typography",
+          "design system",
+          "style guide",
+          "ontwerpsysteem"
+        ],
+        [
+          "expo",
+          "react native"
+        ]
+      ],
+      "document": [
+        [
+          "design system",
+          "typography",
+          "ui"
+        ],
+        [
+          "expo",
+          "react native"
+        ]
+      ]
+    },
+    {
+      "id": "browser-verification",
+      "query": [
+        [
+          "screenshot",
+          "screenshots",
+          "click",
+          "clicks",
+          "browser tests",
+          "klikken",
+          "schermafbeelding",
+          "schermafbeeldingen",
+          "interactions",
+          "ui interactions",
+          "replay"
+        ],
+        [
+          "browser",
+          "web app",
+          "browsertest"
+        ]
+      ],
+      "document": [
+        [
+          "automation",
+          "testing",
+          "playwright"
+        ],
+        [
+          "browser",
+          "playwright",
+          "tests"
+        ]
+      ]
+    },
+    {
+      "id": "webgl-debug",
+      "query": [
+        [
+          "fault",
+          "errors",
+          "error",
+          "debugging",
+          "fout",
+          "debuggen",
+          "reproducible",
+          "reproduceerbare"
+        ],
+        [
+          "threejs",
+          "three js",
+          "webgl"
+        ]
+      ],
+      "document": [
+        [
+          "debugging",
+          "testing"
+        ],
+        [
+          "threejs",
+          "webgl"
+        ]
+      ]
+    },
+    {
+      "id": "postgres-tuning",
+      "query": [
+        [
+          "postgres",
+          "postgresql"
+        ],
+        [
+          "index",
+          "indexes",
+          "indexen",
+          "joins",
+          "optimization",
+          "performance",
+          "query"
+        ]
+      ],
+      "document": [
+        [
+          "postgres",
+          "postgresql",
+          "supabase"
+        ],
+        [
+          "best practices",
+          "optimization",
+          "performance"
+        ]
+      ]
+    },
+    {
+      "id": "physical-collisions",
+      "query": [
+        [
+          "collide",
+          "collisions",
+          "collision",
+          "physics",
+          "botsing",
+          "botsingen",
+          "fysica"
+        ],
+        [
+          "objects",
+          "objecten",
+          "unity",
+          "rigidbody",
+          "game"
+        ]
+      ],
+      "document": [
+        [
+          "physics",
+          "collision",
+          "collisions"
+        ],
+        [
+          "unity",
+          "3d"
+        ]
+      ]
+    }
+  ]
+}

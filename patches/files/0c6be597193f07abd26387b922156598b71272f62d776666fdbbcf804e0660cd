@@ -1,0 +1,87 @@
+"""Fixed vendor help URLs, and a maker or collection on GitHub by its checked name.
+The UI cannot pass an arbitrary URL or command."""
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import install as core
+
+LINKS = {
+    'junie': {
+        'external': 'https://junie.jetbrains.com/docs/',
+        'login': 'https://www.jetbrains.com/help/ai-assistant/install-acp-agents.html',
+        'mcp': 'https://junie.jetbrains.com/docs/junie-cli-mcp-configuration.html',
+    },
+    'muse': {
+        'external': 'https://dev.meta.ai/docs/muse-code',
+        'login': 'https://dev.meta.ai/docs/muse-code/auth',
+        'mcp': 'https://dev.meta.ai/docs/muse-code/extending#mcp-servers',
+    },
+    'grok': {
+        'external': 'https://x.ai/build',
+        'login': 'https://docs.grok.com/build/agents-window/help/getting-started/install',
+        'mcp': 'https://docs.grok.com/build/agents-window/mcp',
+    },
+    'codex': {
+        'install': 'https://learn.chatgpt.com/docs/codex/cli',
+        'login': 'https://learn.chatgpt.com/docs/auth?surface=cli',
+        'mcp': 'https://learn.chatgpt.com/docs/extend/mcp',
+        'extensions': 'https://learn.chatgpt.com/docs/build-skills',
+        'instructions': 'https://learn.chatgpt.com/docs/agent-configuration/agents-md',
+        'plugins': 'https://learn.chatgpt.com/docs/plugins#install-and-use-a-plugin',
+    },
+    'claude': {
+        'install': 'https://code.claude.com/docs/en/setup',
+        'login': 'https://code.claude.com/docs/en/authentication',
+        'mcp': 'https://code.claude.com/docs/en/mcp',
+        'extensions': 'https://code.claude.com/docs/en/skills',
+        'instructions': 'https://code.claude.com/docs/en/memory',
+        'plugins': 'https://claude.com/marketplace',
+    },
+    'antigravity': {
+        'install': 'https://antigravity.google/docs/getting-started',
+        'login': 'https://antigravity.google/docs/install',
+        'mcp': 'https://antigravity.google/docs/mcp',
+        'extensions': 'https://antigravity.google/docs/customization-discovery/',
+        'instructions': 'https://antigravity.google/docs/rules/',
+        'plugins': 'https://antigravity.google/docs/marketplace/',
+    },
+}
+
+
+# A GitHub name, or one repository of it. Nothing else of the address comes from the UI.
+GITHUB = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:/(?!\.{1,2}\Z)[A-Za-z0-9._-]{1,100})?')
+
+
+def repo_of(source):
+    """owner/name when a marketplace comes from GitHub, else ''."""
+    m = re.fullmatch(r'(?:https://github\.com/|git@github\.com:)([^/]+/[^/]+?)(?:\.git)?/?', source) if isinstance(source, str) else None
+    return m[1] if m and GITHUB.fullmatch(m[1]) else ''
+
+
+def open_link(agent, purpose):
+    if agent == 'github':
+        core.require(GITHUB.fullmatch(purpose), 'Onbekende maker of collectie op GitHub.')
+        return _open('https://github.com/' + purpose)
+    if purpose=='skill_help':
+        from desktop_skills import PROFILES
+        core.require(agent in PROFILES, 'Onbekende officiële hulppagina.')
+        return _open(PROFILES[agent][2])
+    core.require(agent in LINKS and purpose in LINKS[agent], 'Onbekende officiële hulppagina.')
+    return _open(LINKS[agent][purpose])
+
+
+def _open(url):
+    if sys.platform == 'win32':
+        os.startfile(url)
+    else:
+        cmd = ('/usr/bin/open',) if sys.platform == 'darwin' else (
+            ('/usr/bin/xdg-open',) if Path('/usr/bin/xdg-open').is_file() else ('/usr/bin/gio', 'open'))
+        core.require(Path(cmd[0]).is_file(), 'Geen standaardbrowser gevonden.')
+        # Callers supply fixed documentation routes or verified provider plugin IDs.
+        result = subprocess.run([*cmd, url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=10)
+        core.require(result.returncode == 0, 'De koppeling kon niet worden geopend. Open de winkel bij de aanbieder.')
+    return {'opened': True}

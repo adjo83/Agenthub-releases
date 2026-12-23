@@ -1,0 +1,281 @@
+"""AI apps as agents in the AI chat of JetBrains IDEs, through ~/.jetbrains/acp.json.
+
+JetBrains documents the file (jetbrains.com/help/ai-assistant/acp.html): "agent_servers" maps the name shown
+in AI chat to {"command", "args", "env"}; "default_mcp_settings" sits beside it. The IDE reads it on start.
+AgentHub writes only its own entries, remembers exactly what it wrote, and never touches an entry the user
+made or changed. Claude Agent and Codex are built into the IDE and read the same files as their CLI.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import app_homes
+import install as core
+
+FILE = '.jetbrains/acp.json'
+STATE = 'jetbrains-acp.json'
+BACKUPS = 'jetbrains-acp-backups'
+LIMIT = 256 * 1024
+# Each command is the one its maker documents for editors.
+AGENTS = {
+    'antigravity': ('Antigravity', ['acp']),          # antigravity.google/docs/cli/acp
+    'grok-desktop': ('Grok Build', ['agent', 'stdio']),  # xai-org/grok-build: "grok agent stdio"
+    'muse': ('Muse Code', ['acp']),                    # dev.meta.ai/docs/muse-code: "muse acp"
+}
+BUILTIN = ['claude', 'codex']
+# AI chat runs ACP agents from 2025.3 on.
+_IDE = re.compile(r'([A-Za-z]+)(\d{4})\.(\d+)\Z')
+_PRODUCTS = {'IntelliJIdea': 'IntelliJ IDEA', 'Idea': 'IntelliJ IDEA', 'AndroidStudio': 'Android Studio'}
+
+
+def _config_root(h):
+    if os.name == 'nt':
+        return h.home / 'AppData/Roaming/JetBrains'
+    if sys.platform == 'darwin':
+        return h.home / 'Library/Application Support/JetBrains'
+    return h.home / '.config/JetBrains'
+
+
+def ides(h):
+    """The newest JetBrains IDE of each product that can run ACP agents in AI chat."""
+    newest = {}
+    try:
+        folders = list(_config_root(h).iterdir())
+    except OSError:
+        return []
+    for folder in folders:
+        m = _IDE.match(folder.name)
+        if not m or not folder.is_dir():
+            continue
+        version = (int(m.group(2)), int(m.group(3)))
+        if version >= (2025, 3) and version > newest.get(m.group(1), (0, 0)):
+            newest[m.group(1)] = version
+    return sorted(f'{_PRODUCTS.get(p, p)} {y}.{n}' for p, (y, n) in newest.items())
+
+
+def _native(path, root, script=False):
+    """The program at path when it is a real program (or the maker's launcher) inside its vendor folder.
+
+    A link is followed only when it stays inside root, as on macOS and Linux installs."""
+    try:
+        if path.is_symlink():
+            if os.name == 'nt':
+                return None
+            target = path.resolve(strict=True)
+            if not target.is_relative_to(root.resolve()):
+                return None
+        else:
+            if getattr(os.lstat(path), 'st_file_attributes', 0) & 0x400:
+                return None
+            target = path
+        if not target.is_file():
+            return None
+        if os.name == 'nt' and path.suffix.lower() == '.cmd':
+            return str(path) if script else None  # Muse's own launcher; it starts the current Muse program.
+        with open(target, 'rb') as f:
+            magic = f.read(4)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if script and magic[:2] == b'#!':
+        return str(path)  # The maker's launcher script at its exact install path.
+    native = magic.startswith(b'MZ') if os.name == 'nt' else (
+        magic == b'\x7fELF' or magic in tuple(bytes.fromhex(x) for x in ('cffaedfe', 'cefaedfe', 'cafebabe')))
+    return str(path) if native else None
+
+
+def command(h, agent):
+    """The app's own program, only where its maker installs it (never a project folder on PATH)."""
+    home = h.home
+    if agent == 'antigravity':
+        search = '' if os.name == 'nt' else os.pathsep.join(('/usr/local/bin', '/usr/bin'))
+        return core.native_probe_executable('antigravity', home, core.native_executable('antigravity', home, search_path=search))
+    if agent == 'grok-desktop':
+        try:
+            grok = app_homes.path(h, '.grok')  # GROK_HOME, as Grok itself reads it.
+        except core.HubError:
+            grok = home / '.grok'
+        places = [(grok / 'bin', grok), (home / '.grok/bin', home / '.grok'), (home / '.local/bin', home / '.local')]
+        names, script = (('grok.exe',) if os.name == 'nt' else ('grok',)), False
+    elif agent == 'muse':
+        places = ([(home / 'AppData/Local/Programs/muse', home / 'AppData/Local/Programs/muse')] if os.name == 'nt'
+                  else [(home / '.local/bin', home / '.local')])
+        names, script = (('muse.cmd',) if os.name == 'nt' else ('muse',)), True
+    else:
+        return None
+    for folder, root in dict.fromkeys(places):
+        for name in names:
+            found = _native(folder / name, root, script)
+            if found:
+                return found
+    return None
+
+
+def _no_duplicates(pairs):
+    seen = {}
+    for key, value in pairs:
+        if key in seen:
+            raise ValueError('duplicate key')
+        seen[key] = value
+    return seen
+
+
+def _no_constant(name):
+    raise ValueError(name)
+
+
+def _finite(text):
+    value = float(text)
+    if value != value or value in (float('inf'), float('-inf')):
+        raise ValueError(text)  # Written back, it would no longer be JSON.
+    return value
+
+
+def _load(h):
+    """(path, document, bytes read). A missing file is an empty document; anything odd is refused."""
+    path = core.safe_path(h.home, FILE)
+    data = core.read_file(path)
+    if data is None:
+        return path, {}, None
+    core.require(len(data) <= LIMIT, 'acp.json is te groot. Er is niets gewijzigd.')
+    try:
+        doc = json.loads(data.decode('utf-8'), object_pairs_hook=_no_duplicates,
+                         parse_constant=_no_constant, parse_float=_finite)
+    except (UnicodeError, ValueError, RecursionError):
+        raise core.HubError('acp.json is geen geldige JSON. Er is niets gewijzigd.')
+    core.require(isinstance(doc, dict) and isinstance(doc.get('agent_servers', {}), dict),
+                 'acp.json heeft niet de vorm die JetBrains beschrijft. Er is niets gewijzigd.')
+    return path, doc, data
+
+
+def _same(present, saved):
+    """AgentHub's entry, also after the IDE rewrote it with an empty env."""
+    if not isinstance(present, dict) or not isinstance(saved, dict):
+        return False
+    rest = {k: v for k, v in present.items() if not (k == 'env' and v in ({}, None))}
+    return rest == saved
+
+
+def _ledger(h):
+    path = core.safe_path(h.state, STATE)
+    data = core.read_file(path)
+    try:
+        saved = json.loads(data) if data else {}
+    except ValueError:
+        saved = {}
+    return {k: v for k, v in saved.items() if k in AGENTS and isinstance(v, dict)} if isinstance(saved, dict) else {}
+
+
+def _entry(h, agent):
+    exe = command(h, agent)
+    return {'command': exe, 'args': list(AGENTS[agent][1])} if exe else None
+
+
+def status(h, connected):
+    found = ides(h)
+    result = {'ides': found, 'file': '~/' + FILE, 'builtin': list(BUILTIN), 'agents': {}}
+    try:
+        _, doc, _ = _load(h)
+    except (core.HubError, OSError) as error:
+        result['error'] = str(error)
+        doc = {}
+    servers = doc.get('agent_servers', {})
+    ledger = _ledger(h)
+    for agent, (name, _) in AGENTS.items():
+        present = servers.get(name)
+        mine = _same(present, ledger.get(agent))
+        exe = command(h, agent)
+        result['agents'][agent] = {
+            'name': name, 'available': bool(exe), 'connected': agent in connected,
+            'added': mine, 'own': present is not None and not mine,
+            # Added by AgentHub, but the program is no longer where it was.
+            'moved': mine and present.get('command') != exe,
+        }
+    return result
+
+
+def _save(h, path, doc, old):
+    # The IDE may have written the file since it was read: never overwrite that change.
+    core.require(core.read_file(path) == old, 'acp.json is net door een ander programma gewijzigd (de IDE?). '
+                                              'Er is niets gewijzigd; probeer het opnieuw.')
+    if old is not None:
+        # Two copies in one clock tick (Windows' clock is coarse) never share a name: the later one
+        # moves on by a microsecond, so both stay and sorting by name keeps their order.
+        when = datetime.now()
+        while True:
+            copy = core.safe_path(h.state, BACKUPS + '/acp-' + when.strftime('%Y%m%d-%H%M%S-%f') + '.json')
+            if not copy.exists():
+                break
+            when += timedelta(microseconds=1)
+        core.atomic(copy, old)
+        for stale in sorted(core.safe_path(h.state, BACKUPS).glob('acp-*.json'))[:-10]:
+            stale.unlink()  # The 10 newest copies are enough.
+    core.atomic(path, (json.dumps(doc, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8'),
+                core.mode(path) or 0o600)
+
+
+def set_agent(h, agent, on, confirmed, connected):
+    core.require(confirmed is True and type(on) is bool, 'Bevestig de wijziging.')
+    core.require(agent in AGENTS, 'Deze AI-app staat al in de JetBrains-IDE of kan daar niet als agent draaien.')
+    name = AGENTS[agent][0]
+    path, doc, old = _load(h)
+    servers = doc.setdefault('agent_servers', {})
+    ledger = _ledger(h)
+    present = servers.get(name)
+    if present is not None and not _same(present, ledger.get(agent)):
+        raise core.HubError(f'In acp.json staat al een agent "{name}" die je zelf hebt ingesteld. '
+                            'AgentHub laat die staan. Er is niets gewijzigd.')
+    if on:
+        core.require(ides(h), 'Geen JetBrains-IDE gevonden die agents in AI-chat kan draaien (2025.3 of nieuwer).')
+        core.require(agent in connected, f'Sta {name} eerst toe in AgentHub. Er is niets gewijzigd.')
+        entry = _entry(h, agent)
+        core.require(entry, f'Het programma van {name} is niet gevonden op de plek waar de maker het installeert. '
+                            'Installeer het opnieuw. Er is niets gewijzigd.')
+        if not _same(present, entry):
+            servers[name] = entry
+            # The record first: if writing acp.json then fails, an unmatched record is harmless,
+            # while an entry without a record would look like the user's own.
+            ledger[agent] = entry
+            core.save(core.safe_path(h.state, STATE), ledger)
+            _save(h, path, doc, old)
+    elif present is not None:
+        del servers[name]
+        _save(h, path, doc, old)
+        ledger.pop(agent, None)
+        core.save(core.safe_path(h.state, STATE), ledger)
+    return status(h, connected)
+
+
+def mine(h, agent):
+    """True when acp.json holds the entry AgentHub wrote for this app."""
+    if agent not in AGENTS:
+        return False
+    try:
+        _, doc, _ = _load(h)
+    except (core.HubError, OSError):
+        return False
+    return _same(doc.get('agent_servers', {}).get(AGENTS[agent][0]), _ledger(h).get(agent))
+
+
+def remove(h, agent):
+    """Take AgentHub's own entry for this app out of acp.json (reset). True when something was removed."""
+    if agent not in AGENTS:
+        return False
+    try:
+        path, doc, old = _load(h)
+    except (core.HubError, OSError):
+        return False
+    ledger = _ledger(h)
+    name = AGENTS[agent][0]
+    servers = doc.get('agent_servers', {})
+    if not _same(servers.get(name), ledger.get(agent)):
+        return False
+    del servers[name]
+    ledger.pop(agent)
+    _save(h, path, doc, old)
+    core.save(core.safe_path(h.state, STATE), ledger)
+    return True

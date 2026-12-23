@@ -1,0 +1,450 @@
+"""Evidence that a collection holds skills: from its file tree, never from words or labels."""
+import base64, time
+import json, sys, tempfile, unittest
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import install as i
+
+COMMIT='c'*40
+
+def blob(path,n=1,mode='100644'):
+    return {'path':path,'mode':mode,'type':'blob','sha':format(n,'040x')}
+
+SKILLS=[blob('README.md',1),blob('skills/pdf/SKILL.md',2),blob('skills/pdf/run.py',3),blob('skills/docx/SKILL.md',4)]
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
+        cache=patch.object(i,'_api_cache_dir',return_value=Path(self.temp.name)/'github'); cache.start(); self.addCleanup(cache.stop)
+        self.trees={}
+        self.calls=[]
+        def tree(repo):
+            self.calls.append(repo)
+            found=self.trees[repo]
+            if isinstance(found,Exception): raise found
+            return COMMIT,found
+        fake=patch.object(i,'_evidence_tree',side_effect=tree); fake.start(); self.addCleanup(fake.stop)
+
+class EvidenceTests(Base):
+
+    def test_tree_without_skill_md_is_none(self):
+        # Like Snailclimb/JavaGuide: the label "skills", but no SKILL.md anywhere.
+        self.trees['owner/guide']=[blob('README.md'),blob('docs/java.md',2)]
+        e=i.repo_evidence('owner/guide','2026-12-01T10:00:00Z')
+        self.assertEqual((e['status'],e['skills'],e['plugin']),('none',0,None))
+        self.assertEqual(e['reason'],'geen skills gevonden')
+
+    def test_tree_with_skill_md_is_proven(self):
+        self.trees['owner/kit']=SKILLS
+        e=i.repo_evidence('owner/kit','2026-12-01T10:00:00Z')
+        self.assertEqual((e['status'],e['skills'],e['commit']),('proven',2,COMMIT))
+        self.assertEqual(e['blobs'],{'skills/pdf':format(2,'040x'),'skills/docx':format(4,'040x')})
+
+    def test_plugin_layout_alone_is_proven(self):
+        self.trees['owner/plug']=[blob('.claude-plugin/plugin.json'),blob('commands/go.md',2)]
+        e=i.repo_evidence('owner/plug','2026-12-01T10:00:00Z')
+        self.assertEqual((e['status'],e['skills'],e['plugin']),('proven',0,'plugin'))
+
+    def test_same_count_as_discover_repo(self):
+        # Shelf and collection page count skills with the same rules, mirrors and translations included.
+        nodes=SKILLS+[blob('docs/zh/pdf/SKILL.md',5),blob('bad name/../SKILL.md',6)]
+        self.trees['owner/kit']=nodes
+        modules,_=i.tree_modules('owner/kit',nodes)
+        e=i.repo_evidence('owner/kit','2026-12-01T10:00:00Z')
+        self.assertEqual(e['skills'],len(modules))
+        with patch.object(i,'github_api',return_value={'full_name':'owner/kit','stargazers_count':5000,'license':{'spdx_id':'MIT'},'default_branch':'main'}), \
+             patch.object(i,'remote_head',return_value=COMMIT), patch.object(i,'remote_tree',return_value=nodes), patch.object(i,'_DOWNLOADS',None):
+            self.assertEqual(len(i.discover_repo('owner/kit')['modules']),e['skills'])
+
+    def test_git_failure_is_unchecked_and_not_stored(self):
+        self.trees['owner/kit']=i.HubError('GitHub niet bereikbaar')
+        e=i.repo_evidence('owner/kit','2026-12-01T10:00:00Z')
+        self.assertEqual(e['status'],'unchecked'); self.assertEqual(e['reason'],'kon nu niet worden gecontroleerd')
+        self.trees['owner/kit']=SKILLS
+        self.assertEqual(i.repo_evidence('owner/kit','2026-12-01T10:00:00Z')['status'],'proven')
+        self.assertEqual(len(self.calls),2)
+
+    def test_cache_hit_needs_same_pushed_at(self):
+        self.trees['owner/kit']=SKILLS
+        i.repo_evidence('owner/kit','2026-12-01T10:00:00Z'); i.repo_evidence('owner/kit','2026-12-01T10:00:00Z')
+        self.assertEqual(len(self.calls),1)
+        i.repo_evidence('owner/kit','2026-12-02T10:00:00Z')
+        self.assertEqual(len(self.calls),2)
+
+    def test_unknown_pushed_at_is_kept_one_day(self):
+        self.trees['owner/kit']=SKILLS
+        with patch.object(i.time,'time',return_value=1_000_000.0): i.repo_evidence('owner/kit','')
+        with patch.object(i.time,'time',return_value=1_000_000.0+23*3600): i.repo_evidence('owner/kit','')
+        self.assertEqual(len(self.calls),1)
+        with patch.object(i.time,'time',return_value=1_000_000.0+25*3600): i.repo_evidence('owner/kit','')
+        self.assertEqual(len(self.calls),2)
+
+    def test_corrupt_or_foreign_cache_file_is_ignored(self):
+        self.trees['owner/kit']=SKILLS
+        i.repo_evidence('owner/kit','2026-12-01T10:00:00Z')
+        [stored]=[p for p in (Path(self.temp.name)/'evidence').glob('*.json') if not p.name.startswith('_')]
+        doc=json.loads(stored.read_text(encoding='utf-8'))
+        stored.write_text(json.dumps(doc|{'repo':'other/repo'}),encoding='utf-8')
+        i.repo_evidence('owner/kit','2026-12-01T10:00:00Z')
+        stored.write_text('{not json',encoding='utf-8')
+        i.repo_evidence('owner/kit','2026-12-01T10:00:00Z')
+        stored.write_text(json.dumps(doc|{'status':'proven','skills':'many'}),encoding='utf-8')
+        self.assertEqual(i.repo_evidence('owner/kit','2026-12-01T10:00:00Z')['skills'],2)
+        self.assertEqual(len(self.calls),4)
+
+    def test_first_proven_is_kept_across_rechecks(self):
+        self.trees['owner/kit']=SKILLS
+        with patch.object(i,'_today',return_value='2026-12-01'): first=i.repo_evidence('owner/kit','2026-12-01T10:00:00Z')
+        with patch.object(i,'_today',return_value='2026-12-09'): again=i.repo_evidence('owner/kit','2026-12-09T10:00:00Z')
+        self.assertEqual((first['first_proven'],again['first_proven']),('2026-12-01','2026-12-01'))
+        self.assertEqual(i.evidence_since(),'2026-12-01')
+
+    def test_newly_proven_lists_the_last_seven_days_newest_first(self):
+        for repo,day in (('owner/old','2026-12-01'),('owner/a','2026-12-10'),('owner/b','2026-12-15'),('owner/edge','2026-12-09')):
+            self.trees[repo]=SKILLS
+            with patch.object(i,'_today',return_value=day): i.repo_evidence(repo,day+'T10:00:00Z')
+        self.trees['owner/guide']=[blob('README.md')]
+        with patch.object(i,'_today',return_value='2026-12-15'): i.repo_evidence('owner/guide','2026-12-15T10:00:00Z')
+        with patch.object(i,'_today',return_value='2026-12-16'): new=i.newly_proven(7)
+        # Seven days with today: the 10th up to and including the 16th; "none" never counts.
+        self.assertEqual(new,['owner/b','owner/a'])
+
+    def test_newly_proven_without_store_is_empty(self):
+        with patch.object(i,'_evidence_dir',return_value=None): self.assertEqual(i.newly_proven(7),[])
+
+    def test_none_has_no_first_proven(self):
+        self.trees['owner/guide']=[blob('README.md')]
+        self.assertIsNone(i.repo_evidence('owner/guide','2026-12-01T10:00:00Z')['first_proven'])
+
+def raw(name,stars=5000,**kwargs):
+    return dict(full_name=name,private=False,archived=False,disabled=False,fork=False,stargazers_count=stars,license={'spdx_id':'MIT'},
+                description='',pushed_at='2026-12-01T10:00:00Z',topics=[],default_branch='main',visibility='public') | kwargs
+
+class SearchEvidenceTests(Base):
+    """search_repos with verify: only proven collections, with honest counts of what was left out."""
+    def setUp(self):
+        super().setUp()
+        memory=patch.dict(i._API_CACHE,clear=True); memory.start(); self.addCleanup(memory.stop)
+        self.pages=[]
+        def get(url):
+            page=self.pages.pop(0) if len(self.pages)>1 else self.pages[0]
+            if isinstance(page,Exception): raise page
+            return json.dumps(page).encode()
+        net=patch.object(i,'_github_get',side_effect=get); net.start(); self.addCleanup(net.stop)
+
+    def search(self,verify=8,query='agent skills'):
+        return i.search_repos(query,{'sort':'stars','deep':False,'verify':verify})
+
+    def test_skill_md_without_skill_word_is_shown_after_check(self):
+        self.pages=[{'items':[raw('owner/office',description='Helpers for Word and PDF files')]}]
+        self.trees['owner/office']=SKILLS
+        out=self.search()
+        self.assertEqual([r['repo'] for r in out['repositories']],['owner/office'])
+        self.assertEqual((out['repositories'][0]['skills'],out['repositories'][0]['plugin_kind']),(2,None))
+        self.assertEqual(out['repositories'][0]['blobs'],{'skills/pdf':format(2,'040x'),'skills/docx':format(4,'040x')})
+
+    def test_label_only_project_is_omitted_and_counted(self):
+        self.pages=[{'items':[raw('owner/guide',90000,description='Java interview guide',topics=['skills']),raw('owner/kit',2000)]}]
+        self.trees['owner/guide']=[blob('README.md')]; self.trees['owner/kit']=SKILLS
+        out=self.search()
+        self.assertEqual([r['repo'] for r in out['repositories']],['owner/kit'])
+        self.assertEqual(out['omitted'],{'no_skills':1,'unchecked':0,'not_checked':0,'apps':0})
+
+    def test_unchecked_is_counted_not_shown(self):
+        self.pages=[{'items':[raw('owner/a',3000),raw('owner/b',2000)]}]
+        self.trees['owner/a']=i.HubError('GitHub niet bereikbaar'); self.trees['owner/b']=SKILLS
+        out=self.search()
+        self.assertEqual([r['repo'] for r in out['repositories']],['owner/b'])
+        self.assertEqual(out['omitted']['unchecked'],1)
+
+    def test_only_the_window_is_checked(self):
+        self.pages=[{'items':[raw('owner/r'+str(n),9000-n) for n in range(5)]}]
+        for n in range(5): self.trees['owner/r'+str(n)]=SKILLS
+        out=self.search(verify=3)
+        self.assertEqual([r['repo'] for r in out['repositories']],['owner/r0','owner/r1','owner/r2'])
+        self.assertEqual(out['omitted']['not_checked'],2); self.assertEqual(len(self.calls),3)
+
+    def test_apps_are_counted(self):
+        self.pages=[{'items':[raw('owner/studio',description='Your AI workspace for agents'),raw('owner/kit',2000)]}]
+        self.trees['owner/kit']=SKILLS
+        out=self.search()
+        self.assertEqual(out['omitted']['apps'],1); self.assertNotIn('owner/studio',self.calls)
+
+    def test_same_input_same_order(self):
+        rows=[raw('owner/b',3000),raw('owner/a',3000),raw('owner/c',4000)]
+        for r in rows: self.trees[r['full_name']]=SKILLS
+        self.pages=[{'items':rows}]
+        first=[r['repo'] for r in self.search()['repositories']]
+        i._API_CACHE.clear()
+        self.pages=[{'items':list(reversed(rows))}]
+        self.assertEqual(first,['owner/c','owner/a','owner/b'])
+        self.assertEqual([r['repo'] for r in self.search()['repositories']],first)
+
+    def test_rate_limit_uses_stale_search(self):
+        self.pages=[{'items':[raw('owner/kit',2000)]}]; self.trees['owner/kit']=SKILLS
+        self.assertFalse(self.search()['stale'])
+        i._API_CACHE.clear(); self.pages=[i.RateLimited('GitHub is even te druk. Probeer het over 5 minuten opnieuw.')]
+        with patch.object(i,'_API_TTL',-1):
+            out=self.search()
+        self.assertTrue(out['stale']); self.assertEqual([r['repo'] for r in out['repositories']],['owner/kit'])
+
+    def test_rate_limit_without_stored_search_is_an_error(self):
+        self.pages=[i.RateLimited('GitHub is even te druk.')]
+        with self.assertRaises(i.HubError): self.search()
+
+    def test_check_repos_reports_reasons(self):
+        self.pages=[{'items':[raw('owner/good'),raw('owner/empty'),raw('owner/old',archived=True),raw('owner/flaky')]}]
+        self.trees.update({'owner/good':SKILLS,'owner/empty':[blob('README.md')],'owner/flaky':i.HubError('weg')})
+        out=i.check_repos(['owner/good','owner/empty','owner/old','owner/missing','owner/flaky'])
+        self.assertEqual([r['repo'] for r in out['repositories']],['owner/good'])
+        self.assertEqual(out['repositories'][0]['skills'],2)
+        self.assertEqual({o['repo']:o['reason'] for o in out['omitted']},{'owner/empty':'geen skills gevonden','owner/old':'gearchiveerd',
+            'owner/missing':'niet gevonden op GitHub','owner/flaky':'kon nu niet worden gecontroleerd'})
+
+    def test_check_repos_asks_short_queries(self):
+        names=['owner/collection-number-'+str(n) for n in range(30)]
+        self.pages=[{'items':[]}]
+        seen=[]
+        real=i.github_api
+        with patch.object(i,'github_api',side_effect=lambda path,params=None,**k:(seen.append(params['q']),real(path,params,**k))[1]):
+            i.check_repos(names)
+        self.assertGreater(len(seen),1); self.assertTrue(all(len(q)<=256 for q in seen))
+        self.assertEqual(sorted(n for q in seen for n in q.replace('repo:','').split()),sorted(names))
+
+    # What is stored shows at once, however old; the fresh answer follows.
+    def test_known_search_shows_the_stored_answer_without_github(self):
+        self.pages=[{'items':[raw('owner/kit',2000)]}]; self.trees['owner/kit']=SKILLS
+        o={'sort':'updated','deep':False,'verify':8,'days':30}
+        self.assertIsNone(i.search_repos('agent skills',o,known=True))
+        i.search_repos('agent skills',o); self.calls.clear()
+        fresh=i.search_repos('agent skills',o,known=True)
+        self.assertTrue(fresh['fresh']); self.assertEqual([r['repo'] for r in fresh['repositories']],['owner/kit'])
+        i._API_CACHE.clear(); self.pages=[AssertionError('geen verzoek aan GitHub')]
+        later=time.time()+3*24*3600  # Three days on: other dates in the question, and an old answer.
+        with patch.object(i.time,'time',return_value=later), patch.object(i,'search_date',return_value='2026-11-25'):
+            old=i.search_repos('agent skills',o,known=True)
+        self.assertFalse(old['fresh']); self.assertLess(old['fetched_at'],later-2*24*3600)
+        self.assertEqual([r['repo'] for r in old['repositories']],['owner/kit']); self.assertEqual(self.calls,[])
+
+    def test_known_search_leaves_out_what_was_never_checked(self):
+        self.pages=[{'items':[raw('owner/kit',2000)]}]; self.trees['owner/kit']=i.HubError('weg')
+        self.search(); self.calls.clear()
+        out=i.search_repos('agent skills',{'sort':'stars','deep':False,'verify':8},known=True)
+        self.assertEqual((out['repositories'],out['omitted']['unchecked'],self.calls),([],1,[]))
+
+    def test_known_check_of_a_fixed_list(self):
+        self.pages=[{'items':[raw('owner/good'),raw('owner/empty')]}]; self.trees.update({'owner/good':SKILLS,'owner/empty':[blob('README.md')]})
+        names=['owner/good','owner/empty']
+        self.assertIsNone(i.check_repos(names,known=True))
+        i.check_repos(names); self.calls.clear(); self.pages=[AssertionError('geen verzoek')]
+        with patch.object(i,'_API_TTL',-1): out=i.check_repos(names,known=True)
+        self.assertFalse(out['fresh']); self.assertEqual([r['repo'] for r in out['repositories']],['owner/good'])
+        self.assertEqual(self.calls,[])
+
+    def test_known_collection_lists_its_skills_before_the_download(self):
+        self.pages=[{'items':[raw('Owner/Kit',2000)]}]; self.trees['Owner/Kit']=SKILLS
+        self.assertIsNone(i.known_repo('Owner/Kit'))
+        self.search(query='kit')
+        out=i.known_repo('owner/kit')
+        self.assertEqual((out['repo'],out['stars'],out['commit'],out['partial']),('Owner/Kit',2000,COMMIT,True))
+        self.assertEqual([m['id'] for m in out['modules']],['docx','pdf'])
+
+    def test_single_skills_are_found_by_name_without_github(self):
+        self.trees.update({'Owner/Office':SKILLS,'owner/tests':[blob('a/pdf-tools/SKILL.md',7),blob('a/notes/SKILL.md',8)],'owner/none':[blob('README.md')]})
+        for r in self.trees: i.repo_evidence(r,'2026-12-01T10:00:00Z',{'description':'','topics':[]},stars=5000)
+        hits=i.find_skills('PDF')
+        self.assertEqual([(h['repo'],h['path']) for h in hits],[('Owner/Office','skills/pdf'),('owner/tests','a/pdf-tools')])
+        self.assertEqual((hits[0]['id'],hits[0]['blob'],hits[0]['commit']),('pdf',format(2,'040x'),COMMIT))
+        self.assertEqual([h['id'] for h in i.find_skills('ik wil een word document maken')],['docx'])
+        self.assertEqual(i.find_skills('zzz'),[]); self.assertEqual(i.find_skills('de'),[])
+
+    def test_more_stars_first_among_equal_names_and_one_per_collection_name(self):
+        self.trees.update({'a/kit':SKILLS,'b/kit':SKILLS})
+        i.repo_evidence('a/kit','x',{},stars=2000); i.repo_evidence('b/kit','x',{},stars=9000)
+        self.assertEqual([h['repo'] for h in i.find_skills('pdf')],['b/kit','a/kit'])
+
+    def test_check_repos_when_search_fails_marks_unchecked(self):
+        self.pages=[i.RateLimited('GitHub is even te druk.')]
+        out=i.check_repos(['owner/good'])
+        self.assertEqual(out['repositories'],[])
+        self.assertEqual(out['omitted'],[{'repo':'owner/good','reason':'kon nu niet worden gecontroleerd'}])
+
+class SummaryTests(unittest.TestCase):
+    """What each skill does, from the description in its own SKILL.md."""
+    def test_description_forms(self):
+        cases={b'---\nname: pdf\ndescription: Read and fill PDF forms.\n---\nBody':'Read and fill PDF forms.',
+               b'---\nname: pdf\ndescription: "Quoted: with colon"\n---\n':'Quoted: with colon',
+               b'---\nname: pdf\ndescription: >\n  Folded over\n  two lines.\nlicense: MIT\n---\n':'Folded over two lines.',
+               b'---\nname: pdf\n---\nNo description':'',
+               b'No frontmatter at all':'',
+               b'---\ndescription: '+b'x'*900+b'\n---\n':'x'*300}
+        for data,want in cases.items():
+            with self.subTest(data=data[:40]): self.assertEqual(i.skill_description(data),want)
+
+    def test_add_summaries_reads_each_skill_md_once(self):
+        found={'repo':'owner/kit','commit':COMMIT,'modules':[{'path':'skills/pdf','id':'pdf','blob':'2'*40},{'path':'skills/docx','id':'docx','blob':'4'*40}]}
+        blobs={'2'*40:b'---\nname: pdf\ndescription: PDF files.\n---\n','4'*40:b'not a skill header'}
+        with patch.object(i,'shared_clone',return_value=Path('cache')) as clone, patch.object(i,'_read_blobs',return_value=blobs) as read:
+            out=i.add_summaries(found)
+        clone.assert_called_once_with('owner/kit',COMMIT); read.assert_called_once()
+        self.assertEqual([m['description'] for m in out['modules']],['PDF files.',''])
+
+    def test_add_summaries_failure_leaves_the_skills(self):
+        found={'repo':'owner/kit','commit':COMMIT,'modules':[{'path':'skills/pdf','id':'pdf','blob':'2'*40}]}
+        with patch.object(i,'shared_clone',side_effect=i.HubError('weg')):
+            out=i.add_summaries(found)
+        self.assertEqual(out['modules'],[{'path':'skills/pdf','id':'pdf','blob':'2'*40}])
+
+class PreviewTests(unittest.TestCase):
+    """A preview of a skill, like the App Store's screenshots: the start of its instructions, as plain text."""
+    def test_body_after_the_header(self):
+        data=b'---\nname: pdf\ndescription: PDF.\n---\n\n# PDF\n\nRead the form first.\n'
+        self.assertEqual(i.skill_preview(data),'# PDF\n\nRead the form first.')
+
+    def test_without_header_the_whole_text_counts(self):
+        self.assertEqual(i.skill_preview(b'# Notes\nJust text.'),'# Notes\nJust text.')
+
+    def test_long_text_stops_at_a_line_and_control_characters_go(self):
+        data=b'---\nname: x\n---\n'+b''.join(b'line %d with words\x07\n'%n for n in range(400))
+        out=i.skill_preview(data)
+        self.assertLessEqual(len(out),i.PREVIEW_CHARS); self.assertTrue(out.endswith('with words'))
+        self.assertNotIn('\x07',out)
+
+    def test_empty_or_unclosed_header(self):
+        self.assertEqual(i.skill_preview(b'---\nname: x\n---\n'),'')
+        self.assertEqual(i.skill_preview(b'---\nname: x\nno end'),'')
+
+    def test_add_summaries_previews_the_first_skills_only(self):
+        modules=[{'path':'skills/s%d'%n,'id':'s%d'%n,'blob':('%x'%n)*40} for n in range(10)]
+        blobs={m['blob']:b'---\ndescription: D.\n---\nBody of '+m['id'].encode() for m in modules}
+        with patch.object(i,'shared_clone',return_value=Path('cache')), patch.object(i,'_read_blobs',return_value=blobs):
+            out=i.add_summaries({'repo':'owner/kit','commit':COMMIT,'modules':modules})
+        self.assertEqual([m.get('preview') for m in out['modules']][:2],['Body of s0','Body of s1'])
+        self.assertEqual(sum('preview' in m for m in out['modules']),i.PREVIEW_SKILLS)
+
+class MatchTests(unittest.TestCase):
+    """The best result says why it is on top, from what rank_search already weighs."""
+    def row(self,name,description='',topics=()):
+        return {'repo':name,'description':description,'topics':list(topics),'stars':5000,'pushed_at':'','forks':None}
+    def test_match_names_the_strongest_field(self):
+        rows=[self.row('owner/pdf-kit'),self.row('owner/office',description='Fill pdf forms'),self.row('owner/docs',topics=['pdf']),self.row('owner/other')]
+        out={r['repo']:(r['match'],r['match_word']) for r in i.rank_search(rows,['pdf'],'relevance')}
+        self.assertEqual(out,{'owner/pdf-kit':('name','pdf'),'owner/office':('description','pdf'),'owner/docs':('topics','pdf'),'owner/other':('readme',None)})
+    def test_owner_search_matches_the_maker(self):
+        [r]=i.rank_search([self.row('obra/superpowers')],['obra'],'relevance')
+        self.assertEqual((r['match'],r['match_word']),('owner','obra'))
+
+PNG=b'\x89PNG\r\n\x1a\n'+b'\0'*100
+JPEG=b'\xff\xd8\xff\xe0'+b'\0'*100
+
+class AvatarTests(Base):
+    """Owner pictures come only from GitHub's avatar host, by owner id, as small PNG or JPEG, kept a week."""
+    def setUp(self):
+        super().setUp()
+        self.served={}; self.asked=[]
+        def get(owner_id):
+            self.asked.append(owner_id)
+            found=self.served[owner_id]
+            if isinstance(found,Exception): raise found
+            return found
+        fake=patch.object(i,'_avatar_get',side_effect=get); fake.start(); self.addCleanup(fake.stop)
+        # The ids come with every GitHub search answer; organisations have no picture under their name.
+        i._remember_owners([{'owner':{'login':login,'id':n}} for n,login in enumerate(('anthropics','obra','svg','gif','big','a','b'),1)])
+
+    def test_png_and_jpeg_become_data_urls(self):
+        self.served={1:PNG,2:JPEG}
+        self.assertEqual(i.owner_avatar('anthropics'),'data:image/png;base64,'+base64.b64encode(PNG).decode())
+        self.assertTrue(i.owner_avatar('obra').startswith('data:image/jpeg;base64,'))
+
+    def test_other_types_and_large_files_are_refused(self):
+        self.served={3:b'<svg xmlns="http://www.w3.org/2000/svg"/>',4:b'GIF89a'+b'\0'*10,5:PNG+b'\0'*(64*1024)}
+        for owner in ('svg','gif','big'): self.assertIsNone(i.owner_avatar(owner),owner)
+
+    def test_bad_or_unknown_owners_never_reach_the_network(self):
+        for owner in ('../etc','a/b','x'*40,'','-lead','owner?s=1','unknown'):
+            self.assertIsNone(i.owner_avatar(owner),owner)
+        self.assertEqual(self.asked,[])
+
+    def test_odd_ids_are_not_remembered(self):
+        i._remember_owners([{'owner':{'login':'odd','id':'12/../x'}},{'owner':{'login':'neg','id':-1}},{'owner':'x'},{'nothing':1},'row'])
+        self.assertIsNone(i.owner_avatar('odd')); self.assertIsNone(i.owner_avatar('neg'))
+        self.assertEqual(self.asked,[])
+
+    def test_kept_a_week_on_disk(self):
+        self.served={1:PNG}
+        first=i.owner_avatar('anthropics')
+        self.assertEqual(i.owner_avatar('Anthropics'),first)
+        self.assertEqual(self.asked,[1])
+        later=time.time()+8*24*3600
+        with patch.object(i.time,'time',return_value=later): i.owner_avatar('anthropics')
+        self.assertEqual(self.asked,[1,1])
+
+    def test_network_failure_gives_none_and_is_tried_again(self):
+        self.served={2:i.HubError('niet bereikbaar')}
+        self.assertIsNone(i.owner_avatar('obra'))
+        self.served={2:JPEG}
+        self.assertTrue(i.owner_avatar('obra'))
+
+    def test_many_owners_at_once(self):
+        self.served={6:PNG,7:b'nope'}
+        self.assertEqual(set(i.owner_avatars(['a','b','a'])),{'a','b'})
+        self.assertIsNone(i.owner_avatars(['b'])['b'])
+
+    def test_search_and_check_remember_owner_ids(self):
+        rows=[raw('Maker/kit',owner={'login':'Maker','id':42})]
+        with patch.object(i,'_github_get',return_value=json.dumps({'items':rows,'total_count':1}).encode()):
+            self.trees['Maker/kit']=SKILLS; i.check_repos(['Maker/kit'])
+        self.served={42:PNG}
+        self.assertTrue(i.owner_avatar('maker'))
+
+class AvatarHostTests(unittest.TestCase):
+    def test_redirect_and_other_hosts_are_refused(self):
+        class Response:
+            def __init__(self,url): self.url=url
+            def geturl(self): return self.url
+            def read(self,n): return PNG
+            def __enter__(self): return self
+            def __exit__(self,*a): return False
+        opener=type('O',(),{'open':lambda self,req,timeout=None: Response('https://evil.example/x.png')})()
+        with patch.object(i.urllib.request,'build_opener',return_value=opener):
+            with self.assertRaises(i.HubError): i._avatar_get(76263028)
+        opener=type('O',(),{'open':lambda self,req,timeout=None: Response(req.full_url)})()
+        with patch.object(i.urllib.request,'build_opener',return_value=opener) as build:
+            self.assertEqual(i._avatar_get(76263028),PNG)
+        self.assertIsInstance(build.call_args.args[0],i.NoRedirect)
+
+class EvidenceTreeTests(unittest.TestCase):
+    """One proof costs four Git processes: on Windows each one costs time, the download is what matters."""
+    def setUp(self):
+        self.calls=[]; self.answer=(COMMIT+'\n'+COMMIT+'\n').encode()
+        fake=patch.object(i,'run',side_effect=self.run_git); fake.start(); self.addCleanup(fake.stop)
+
+    def run_git(self,cmd,timeout=120,data=None):
+        self.calls.append(cmd)
+        if 'init' in cmd: Path(cmd[-1]).mkdir(parents=True)
+        if 'rev-parse' in cmd: return self.answer
+        if 'ls-tree' in cmd: return b'100644 blob '+b'1'*40+b'\tskills/a/SKILL.md\0'+b'040000 tree '+b'2'*40+b'\tskills\0'
+        return b''
+
+    def test_four_git_processes_and_the_download_stays_usable(self):
+        commit,nodes=i._evidence_tree('Owner/Kit')
+        self.assertEqual(commit,COMMIT)
+        self.assertEqual([n['path'] for n in nodes],['skills/a/SKILL.md','skills'])
+        self.assertEqual(len(self.calls),4)
+        fetch=next(c for c in self.calls if 'fetch' in c)
+        self.assertIn('--filter=blob:none',fetch); self.assertIn('--depth=1',fetch)
+        # The safe Git settings come along on every call.
+        self.assertTrue(all('protocol.allow=never' in c and 'http.followRedirects=false' in c for c in self.calls))
+        # An install later fetches file contents from the same download: GitHub stays its only source.
+        cache=i._CLONES[('owner/kit',COMMIT)]
+        config=(cache/'config').read_text()
+        for line in ('url = https://github.com/Owner/Kit','promisor = true','partialclonefilter = blob:none'): self.assertIn(line,config)
+        self.assertIn(str(cache),i._PARTIAL)
+
+    def test_a_tag_instead_of_a_commit_is_refused(self):
+        self.answer=(('3'*40)+'\n'+COMMIT+'\n').encode()
+        with self.assertRaises(i.HubError): i._evidence_tree('owner/kit')
+
+if __name__=='__main__':
+    unittest.main()

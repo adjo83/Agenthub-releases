@@ -1,0 +1,39 @@
+"""Direct imports and explicit target constraints; no live network or model calls."""
+import shutil, sys, tempfile, unittest
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import install as i
+from catalog_fixture import make_workspace
+
+class CatalogPlatformTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory(); self.base=Path(self.temp.name); self.root=self.base/'hub'; make_workspace(self.root); shutil.copy2(i.ROOT/'install.py',self.root/'install.py'); self.home=self.base/'home';self.home.mkdir();self.h=i.Hub(self.root,self.home)
+    def tearDown(self): self.temp.cleanup()
+    def test_import_only_selected_platform_and_review_pending(self):
+        row={'id':'synthetic-browser-skill','path':'skills/synthetic-browser-skill'}
+        with patch.object(i,'discover_repo',return_value={'modules':[{'path':row['path'],'blob':'a'*40}]}),patch.object(i.Hub,'fetch',side_effect=i.HubError('offline')):
+            result=self.h.register_remote(row['id'],'owner/approved-fixture',row['path'],'b'*40,'a'*40,['claude'])
+        self.assertEqual(result['status'],'blocked');r=self.h.entry(self.h.records(),row['id']);self.assertEqual(r['agents'],['claude']);self.assertEqual(r['supported_agents'],['claude']);self.assertEqual(r['status'],'pending');self.assertEqual(r['scope'],'task');self.assertTrue((self.root/'library'/row['id']/'SOURCE.json').exists()); self.assertNotIn(row['id'],[x['id'] for x in self.h.find('browser testing with devtools','claude')]);
+        before=self.h.manifest.read_bytes()
+        with self.assertRaises(i.HubError): self.h.configure(row['id'],agents=['codex'])
+        with self.assertRaises(i.HubError): self.h.batch_configure([row['id'],'frontend-design'],agents=['antigravity'])
+        self.assertEqual(self.h.manifest.read_bytes(),before)
+    def test_targets_exact_native_files_and_rollback(self):
+        src=self.base/'local';src.mkdir();(src/'SKILL.md').write_text('---\nname: single-platform\ndescription: Synthetic target fixture\n---\nTest only.\n'); self.h.import_local('single-platform',src,'Synthetic fixture'); r=self.h.entry(self.h.records(),'single-platform');self.h.approve('single-platform',r['digest'],'fixture','Synthetic fixture reviewed');self.h.configure('single-platform','native',['claude'],True,supported_agents=['claude']);self.h.setup(list(i.ADAPTERS)); self.assertTrue((self.home/'.claude/skills/single-platform/SKILL.md').is_file());self.assertFalse((self.home/'.agents/skills/single-platform/SKILL.md').exists());self.assertFalse((self.home/'.gemini/config/skills/single-platform/SKILL.md').exists()); self.assertNotIn('single-platform',[x['id'] for x in self.h.find('single platform','codex')]); self.h.configure('single-platform',agents=['codex'],supported_agents=['codex']);self.h.setup(list(i.ADAPTERS));self.assertFalse((self.home/'.claude/skills/single-platform/SKILL.md').exists());self.assertTrue((self.home/'.agents/skills/single-platform/SKILL.md').is_file());
+        with self.assertRaises(i.HubError):self.h.rollback()
+
+    def test_two_agent_skill_is_not_copied_to_third_or_external_agent(self):
+        src=self.base/'two';src.mkdir()
+        (src/'SKILL.md').write_text('---\nname: two-platforms\ndescription: Synthetic scope test\n---\nTest only.\n')
+        self.h.import_local('two-platforms',src,'Synthetic fixture')
+        entry=self.h.entry(self.h.records(),'two-platforms')
+        self.h.approve('two-platforms',entry['digest'],'fixture','Synthetic fixture reviewed')
+        self.h.configure('two-platforms','native',['codex','claude'],True,supported_agents=['codex','claude'])
+        self.h.setup(list(i.ADAPTERS))
+        for agent,(_,_,root) in i.ADAPTERS.items():
+            f=self.home/root/'two-platforms/SKILL.md'
+            self.assertEqual(f.is_file(),agent in ('codex','claude'))
+        for target in ('antigravity','muse','grok'):
+            with self.subTest(target=target),self.assertRaises(i.HubError):
+                self.h.configure('two-platforms',agents=[target])

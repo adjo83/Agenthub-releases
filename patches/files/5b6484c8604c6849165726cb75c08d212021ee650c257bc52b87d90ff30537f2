@@ -1,0 +1,147 @@
+import json
+import sys
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import local_usage as usage
+
+
+def codex(i, o, last_i, last_o, cache=0, reasoning=0, t='2026-12-02T12:00:00Z'):
+    def raw(i,o,c,r):
+        return dict(input_tokens=i,output_tokens=o,total_tokens=i+o,cached_input_tokens=c,reasoning_output_tokens=r)
+    return dict(type='event_msg',timestamp=t,payload={'type':'token_count','info':{
+        'total_token_usage':raw(i,o,cache,reasoning), 'last_token_usage':raw(last_i,last_o,cache,reasoning)}})
+
+
+def claude(out=60, stamp='2026-12-02T12:00:00Z'):
+    return {'type':'assistant','timestamp':stamp,'sessionId':'private-session','message':{
+        'id':'private-message','model':'claude-test','content':'private prompt',
+        'usage':{'input_tokens':100,'output_tokens':out,'cache_read_input_tokens':30,'cache_creation_input_tokens':20}}}
+
+
+def muse(rid, i=100, o=40, cached=30, reasoning=5, when=1796212800000000, kind='model_completed', session='s1'):
+    """A Muse Code record; when is recorded_at in microseconds (2026-12-02 12:00 UTC)."""
+    return {'schema_version':1,'id':rid,'stream':{'kind':'session','id':session},'recorded_at':when,
+            'record_type':'event','payload_type':'runtime.session','payload':{'event':{
+                'kind':kind,'estimated_prompt_tokens':8,
+                'usage':{'cached_tokens':cached,'input_tokens':i,'output_tokens':o,'reasoning_tokens':reasoning}},
+                'kind':'run'}}
+
+
+class UsageTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.home=Path(self.temp.name)
+        self.addCleanup(self.temp.cleanup)
+        self.today=usage.day_of('2026-12-02T12:00:00Z')
+
+    def write(self, rel, rows):
+        p=self.home/rel
+        p.parent.mkdir(parents=True,exist_ok=True)
+        p.write_text(''.join(json.dumps(r)+'\n' for r in rows),encoding='utf-8')
+        return p
+
+    def test_a_moved_codex_folder_is_read_there(self):
+        rows=[{'type':'turn_context','payload':{'model':'gpt-test'}},codex(10,5,10,5)]
+        self.write('elders/sessions/x.jsonl',rows)
+        self.write('.codex/sessions/old.jsonl',rows+[codex(30,9,20,4)])
+        r=usage.report(self.home,7,self.today,env={'CODEX_HOME':str(self.home/'elders')})
+        self.assertEqual(r['sources']['codex']['tokens']['total'],15)
+        self.assertEqual(r['sources']['codex']['files'],1)
+
+    def test_muse_counts_each_model_call_once(self):
+        frame={'retained_frame':'session_permission_transaction','children':[
+            {'child_index':0,'record_json':json.dumps(muse('b',10,5,0,0))}]}
+        attribution={'id':'g','stream':{'id':'s1'},'recorded_at':1796212800000000,'payload_type':'runtime.session',
+                     'payload':{'event':{'kind':'goal_usage_attribution','record':{'quantity':{'input_tokens':999,'output_tokens':999}}}}}
+        rows=[muse('a'),muse('a'),frame,attribution,muse('c',0,0,0,0),{'payload_type':'session.end'}]
+        self.write('.local/share/muse/sessions/2026/12/02/s1/session.jsonl',rows)
+        # A resumed session writes into the folder of its first day; the record id still counts once.
+        self.write('.local/share/muse/sessions/2026/12/01/s1/session.jsonl',[muse('a')])
+        r=usage.report(self.home,7,self.today)['sources']['muse']
+        self.assertEqual(r['status'],'measured')
+        self.assertEqual(r['records'],2)
+        self.assertEqual(r['tokens'],{'input':110,'output':45,'cache_read':30,'reasoning':5,'total':155})
+
+    def test_muse_days_come_from_recorded_at_and_sessions_can_be_moved(self):
+        two_days_later=1796212800000000+2*86400*10**6
+        self.write('m/sessions/2026/11/30/s2/session.jsonl',[muse('x',when=two_days_later-9*86400*10**6),muse('y')])
+        r=usage.report(self.home,7,self.today,env={'MUSE_SESSIONS_DIR':str(self.home/'m'/'sessions')})
+        self.assertEqual(r['sources']['muse']['records'],1)
+        self.assertEqual([d['date'] for d in r['daily'] if d['agent']=='muse'],['2026-12-02'])
+
+    def test_accounting_deduplicates_and_does_not_expose_noisy_logs(self):
+        c=[{'type':'session_meta','payload':{'id':'one','cwd':'very private'}},
+           {'type':'turn_context','payload':{'model':'gpt-test'}},
+           codex(110,40,110,40,20,5),codex(110,40,110,40,20,5),
+           codex(190,71,80,31,53,7)]
+        self.write('.codex/sessions/x.jsonl',c)
+        self.write('.codex/archived_sessions/same.jsonl',c)
+        self.write('.claude/projects/p/x.jsonl',[claude(30),claude(60)])
+        r=usage.report(self.home,7,self.today)
+        self.assertEqual(r['sources']['codex']['tokens'],{'input':190,'output':71,'total':261,'cache_read':53,'reasoning':7})
+        self.assertEqual(r['sources']['codex']['records'],2)
+        self.assertEqual(r['sources']['claude']['tokens']['total'],210)
+        self.assertEqual(r['sources']['claude']['tokens']['input'],150)
+        self.assertEqual(r['sources']['antigravity']['status'],'unsupported')
+        self.assertNotIn('private',json.dumps(r))
+        self.assertEqual({x['model'] for x in r['models']},{'gpt-test','claude-test'})
+
+    def test_period_deltas_and_optional_fields(self):
+        self.write('.codex/sessions/x.jsonl',[codex(900,40,900,40,t='2026-11-12T12:00:00Z'),codex(920,51,20,11)])
+        self.write('.claude/projects/p/test.jsonl',[claude(stamp='2026-11-12T12:00:00Z')])
+        r=usage.report(self.home,7,self.today)
+        self.assertEqual(r['sources']['codex']['tokens']['total'],31)
+        self.assertEqual(r['sources']['claude']['status'],'empty')
+        self.assertNotIn('cache_write',r['sources']['codex']['tokens'])
+        self.assertEqual(usage.report(self.home,30,self.today)['sources']['claude']['tokens']['total'],210)
+
+    def big_line(self, with_usage):
+        # A screenshot in a conversation: one line far over the 1 MB line limit.
+        row={'type':'user','timestamp':'2026-12-02T12:00:00Z','message':{'content':'x'*1_500_000}}
+        if with_usage:
+            row['message']['usage']={'input_tokens':5}
+        return row
+
+    def test_big_line_without_usage_is_not_partial(self):
+        self.write('.claude/projects/p/x.jsonl',[self.big_line(False),claude(60)])
+        r=usage.report(self.home,7,self.today)['sources']['claude']
+        self.assertEqual((r['status'],r['tokens']['total']),('measured',210))
+        self.assertEqual(r['warnings'],[])
+
+    def test_big_line_with_usage_is_partial(self):
+        self.write('.claude/projects/p/x.jsonl',[claude(60),self.big_line(True),claude(60,'2026-12-02T13:00:00Z')])
+        r=usage.report(self.home,7,self.today)['sources']['claude']
+        self.assertEqual(r['status'],'partial')
+        self.assertEqual(r['warnings'],['oversize_line'])
+        self.assertEqual(r['tokens']['total'],210)
+
+    def test_old_files_do_not_use_the_budget(self):
+        import os
+        old=self.write('.claude/projects/p/old.jsonl',[claude(stamp='2026-10-01T12:00:00Z')]*20)
+        stamp=datetime(2026,10,1).timestamp(); os.utime(old,(stamp,stamp))
+        self.write('.claude/projects/p/new.jsonl',[claude(60)])
+        with patch.object(usage,'MAX_BYTES',old.stat().st_size-1):
+            r=usage.report(self.home,7,self.today)['sources']['claude']
+        self.assertEqual((r['status'],r['tokens']['total']),('measured',210))
+
+    def test_scan_reports_limits_and_ignores_links(self):
+        p=self.write('.codex/sessions/x.jsonl',[codex(1,1,1,1)])
+        (p.parent/'broken.jsonl').write_bytes(b'{\n')
+        leaf=self.write('private.jsonl',[claude()])
+        other=self.home/'.claude/projects/p'
+        other.mkdir(parents=True)
+        try:
+            (other/'linked.jsonl').symlink_to(leaf)
+        except (OSError,NotImplementedError):
+            pass
+        self.assertEqual(usage.report(self.home,7,self.today)['sources']['claude']['status'],'missing')
+        self.assertIn('invalid_rows',usage.report(self.home,7,self.today)['sources']['codex']['warnings'])
+        with patch.object(usage,'MAX_FILE',2):
+            r=usage.report(self.home,7,self.today)
+        self.assertEqual(r['sources']['codex']['status'],'partial')
+        self.assertIn('scan_limit',r['sources']['codex']['warnings'])

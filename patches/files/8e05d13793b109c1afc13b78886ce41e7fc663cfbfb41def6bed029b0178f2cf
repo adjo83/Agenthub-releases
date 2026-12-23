@@ -1,0 +1,188 @@
+"""Fixed local provider plugin operations; no model, shell, or catalog fetch."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import stat
+
+import agent_readiness
+import install as core
+import provider_help
+
+PROVIDERS = {'claude', 'antigravity'}
+CLAUDE_ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}@[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\Z')
+GOOGLE_ID = re.compile(r'[a-z0-9][a-z0-9_-]{0,79}\Z')
+SHORT = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9 ._+-]{0,63}\Z')
+SCOPES = {'user','project','local','managed'}
+GOOGLE_ROOT = '.gemini/config/plugins'
+CLAUDE_CACHE = '.claude/plugins/cache'
+CLAUDE_MARKETS = '.claude/plugins/known_marketplaces.json'
+MAX_ROWS = 1000
+
+
+def _program(h, agent):
+    core.require(agent in PROVIDERS, 'Deze app heeft geen ondersteunde lokale pluginlijst.')
+    exe = core.native_probe_executable(agent,h.home,core.native_executable(agent,h.home))
+    core.require(exe is not None, 'Geen herkenbare officiële lokale installatie gevonden.')
+    if agent == 'claude':
+        value = os.environ.get('CLAUDE_CONFIG_DIR')
+        core.require(not value or Path(value)==h.home/'.claude',
+                     'Dit Claude-profiel gebruikt een afwijkende map. Niets gewijzigd.')
+        core.require(not agent_readiness._claude_uses_helper(h.home),
+                     'Dit Claude-profiel gebruikt een accounthelper. AgentHub start die niet.')
+    else:
+        folder = core.safe_path(h.home,GOOGLE_ROOT)
+        core.require(not folder.exists() or folder.is_dir(), 'Ongeldige persoonlijke pluginmap.')
+    return exe
+
+
+def _run(exe, agent, home, args):
+    code, out, error = agent_readiness._run_local(
+        exe, agent, home, args, max_bytes=1024*1024, timeout=12,
+        extra_env={'DISABLE_AUTOUPDATER':'1','AGY_CLI_DISABLE_AUTO_UPDATE':'true'})
+    core.require(not error and code==0, 'De lokale app gaf geen bruikbaar antwoord. Controleer de app en probeer opnieuw.')
+    return out
+
+
+def _short(v, fallback=''):
+    return v if isinstance(v,str) and SHORT.fullmatch(v) else fallback
+
+
+def _origin(name, agent):
+    """Who put the plugin there: the user, the app itself, or the user's account."""
+    market=name.rpartition('@')[2].casefold() if agent=='claude' else ''
+    return {'builtin':'builtin','synced':'account'}.get(market,'own')
+
+
+def _parse(payload, agent):
+    try:
+        data=json.loads(payload.decode('utf-8'))
+    except (ValueError,UnicodeError,RecursionError):
+        raise core.HubError('De app gaf geen leesbare pluginlijst.') from None
+    core.require(isinstance(data,list) and len(data)<=MAX_ROWS, 'Onbekende of te grote pluginlijst.')
+    result=[]; unique=set()
+    for x in data:
+        if not isinstance(x,dict):
+            raise core.HubError('Onbekend formaat van de pluginlijst.')
+        key='id' if agent=='claude' else 'name'
+        name=x.get(key); scope=x.get('scope') if agent=='claude' else 'user'
+        check=CLAUDE_ID if agent=='claude' else GOOGLE_ID
+        core.require(isinstance(name,str) and check.fullmatch(name) and isinstance(scope,str) and
+                     scope in SCOPES and type(x.get('enabled')) is bool,
+                     'De lokale app gaf een onverwachte pluginstatus.')
+        pair=(name.casefold(),scope)
+        core.require(pair not in unique, 'Dubbele pluginregistratie; probeer het bij de aanbieder.')
+        unique.add(pair)
+        # Never pass plugin paths, tools, tokens, or provider error output to the UI.
+        title=_short(x.get('displayName'))
+        result.append(({'name':name,'scope':scope,'enabled':x['enabled'],
+                         'version':_short(x.get('version')),
+                         'source':_short(x.get('source')),'origin':_origin(name,agent)}
+                         |({'title':title} if title else {}),x.get('installPath' if agent=='claude' else 'path')))
+    return sorted(result,key=lambda p:(p[0]['name'].casefold(),p[0]['scope']))
+
+
+def _list(h, agent, exe):
+    return _parse(_run(exe,agent,h.home,('plugin','list','--json')),agent)
+
+
+def _identity(p):
+    info=p.lstat()
+    return [info.st_dev,info.st_ino,info.st_mode,info.st_size,info.st_mtime_ns,info.st_ctime_ns]
+
+
+def _personal_directory(h, agent, item, path_value, *, stamp=True):
+    core.require(item['scope']=='user' and isinstance(path_value,str),
+                 'Deze plugin staat niet in de ondersteunde persoonlijke map.')
+    if agent=='antigravity':
+        relative=GOOGLE_ROOT+'/'+item['name']
+    else:
+        plugin,marketplace=item['name'].split('@',1)
+        core.require(item['origin']=='own',
+                     'Ingebouwde of accountplugins kun je hier niet verwijderen.')
+        version=item['version']
+        core.require(bool(version) and SHORT.fullmatch(version), 'Onbekende geïnstalleerde pluginversie.')
+        relative=f'{CLAUDE_CACHE}/{marketplace}/{plugin}/{version}'
+    path=core.safe_path(h.home,relative)
+    core.require(path.is_dir() and Path(path_value)==path,
+                 'Deze plugin staat niet in de ondersteunde persoonlijke map.')
+    if not stamp:
+        return path,None
+    entries=[]
+    # Validate that the vendor operation only concerns a regular local tree.
+    # Bounded walk, including links, junctions and nested mounts; no contents read.
+    for index, member in enumerate(path.rglob('*')):
+        core.require(index<5000, 'Deze plugin is te groot voor gecontroleerde verwijdering.')
+        key=member.relative_to(h.home).as_posix()
+        check=core.safe_path(h.home,key); info=check.lstat()
+        core.require(stat.S_ISDIR(info.st_mode) or (stat.S_ISREG(info.st_mode) and info.st_nlink==1),
+                     'De plugin bevat een niet-ondersteund bestand. Niets gewijzigd.')
+        entries.append((key,_identity(check)))
+    return path,core.sha(json.dumps([_identity(path),sorted(entries)]).encode())
+
+
+def _market_repos(h):
+    """The GitHub collection of each marketplace Claude Code knows; unreadable means unknown."""
+    try:
+        path=core.safe_path(h.home,CLAUDE_MARKETS)
+        known=json.loads(path.read_bytes()) if path.is_file() and path.stat().st_size<=1024*1024 else {}
+    except (OSError,ValueError,RecursionError,core.HubError):
+        return {}
+    found={}
+    for name,entry in (known.items() if isinstance(known,dict) else ()):
+        source=entry.get('source') if isinstance(entry,dict) else None
+        if not isinstance(source,dict): continue
+        repo=source.get('repo') if source.get('source')=='github' else None
+        found[name]=provider_help.repo_of('https://github.com/'+repo if isinstance(repo,str) else source.get('url'))
+    return found
+
+
+def inventory(h, agent, can_remove):
+    exe=_program(h,agent)
+    markets=_market_repos(h) if agent=='claude' else {}
+    rows=[]
+    for item,path in _list(h,agent,exe):
+        may_remove=False
+        if can_remove:
+            try:
+                _personal_directory(h,agent,item,path,stamp=False)
+                may_remove=True
+            except (ValueError,OSError,core.HubError):
+                pass
+        repo=markets.get(item['name'].rpartition('@')[2])
+        rows.append(item|{'can_remove':may_remove}|({'repo':repo} if repo else {}))
+    return {'plugins':rows}
+
+
+def _plan(h, agent, name):
+    core.require(agent in PROVIDERS and (GOOGLE_ID if agent=='antigravity' else CLAUDE_ID).fullmatch(name),
+                 'Ongeldige plugin voor deze actie.')
+    exe=_program(h,agent)
+    found=next(((item,path) for item,path in _list(h,agent,exe) if item['name']==name and item['scope']=='user'),None)
+    core.require(found is not None, 'Deze plugin is niet meer lokaal geregistreerd.')
+    item,path_value=found
+    path,digest=_personal_directory(h,agent,item,path_value)
+    token=core.sha(json.dumps([agent,str(h.home),exe,_identity(Path(exe)),item,str(path),digest],sort_keys=True).encode())
+    return item|{'token':token},exe,path
+
+
+def preview_remove(h, agent, name):
+    return _plan(h,agent,name)[0]
+
+
+def remove(h, agent, name, token, confirmed):
+    core.require(confirmed is True, 'Bevestig eerst welke plugin je wilt verwijderen.')
+    current,exe,path=_plan(h,agent,name)
+    core.require(current['token']==token,'De plugin is intussen gewijzigd. Bekijk de lijst opnieuw.')
+    args=('plugin','uninstall',name)
+    if agent=='claude':
+        # No pruning, no project mutations. Keep the vendor's persistent-data
+        # directory; Claude may still clear plugin options or credentials.
+        args+=('--scope','user','--keep-data')
+    _run(exe,agent,h.home,args)
+    registered=any(x['name']==name and x['scope']=='user' for x,_ in _list(h,agent,exe))
+    core.require(not registered and (agent=='claude' or not path.exists() and not path.is_symlink()),
+                 'De AI-app heeft verwijdering niet volledig bevestigd. Controleer in die app.')
+    return {'name':name,'removed_verified':True}

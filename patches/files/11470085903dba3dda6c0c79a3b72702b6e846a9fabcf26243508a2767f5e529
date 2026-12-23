@@ -1,0 +1,241 @@
+"""Bounded, opt-in read-only provider status and local extension evidence."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+import queue
+import signal
+import stat
+import subprocess
+import tempfile
+import threading
+from pathlib import Path
+
+import install as core
+
+_STATUS_ARGS = {'codex': ('login', 'status'), 'claude': ('auth', 'status')}
+_STATUS_MAX = 32768
+_STATUS_TIMEOUT = 5
+_SKILL_MAX = 512 * 1024
+_INVENTORY_MAX = 80
+_PROFILE = {'codex': ('CODEX_HOME', '.codex'), 'claude': ('CLAUDE_CONFIG_DIR', '.claude')}
+_CREDENTIAL_ENV = {
+    'codex': {'CODEX_API_KEY', 'OPENAI_API_KEY', 'CODEX_ACCESS_TOKEN', 'OPENAI_IDENTITY_TOKEN_FILE',
+              'OPENAI_FEDERATION_RULE_ID', 'OPENAI_WORKLOAD_IDENTITY_CONTEXT', 'AWS_BEARER_TOKEN_BEDROCK'},
+    'claude': {'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN',
+               'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
+               'CLAUDE_CODE_USE_GATEWAY', 'ANTHROPIC_BASE_URL'},
+}
+_LOCAL_ENV = {'HOME', 'USERPROFILE', 'PATH', 'SystemRoot', 'WINDIR', 'APPDATA', 'LOCALAPPDATA',
+              'LANG', 'LC_ALL', 'TMPDIR', 'TMP', 'TEMP', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
+              'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR'}
+_CLAUDE_HELPERS = {'apiKeyHelper', 'awsAuthRefresh', 'awsCredentialExport', 'gcpAuthRefresh'}
+
+
+def _short_regular(path, limit):
+    flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+    with os.fdopen(os.open(path, flags), 'rb') as f:
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError('Not a small regular file')
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError('Size limit exceeded')
+    return data
+
+
+def _claude_uses_helper(home):
+    # Never inspect .claude.json or credential storage. Inspect only known settings.
+    for rel in ('.claude/settings.json', '.claude/settings.local.json'):
+        path = core.safe_path(home, rel)
+        try:
+            doc = json.loads(_short_regular(path, _SKILL_MAX))
+        except FileNotFoundError:
+            continue
+        if not isinstance(doc, dict):
+            raise ValueError('Invalid native settings')
+        if _CLAUDE_HELPERS.intersection(doc):
+            return True
+        env = doc.get('env')
+        if isinstance(env, dict) and _CREDENTIAL_ENV['claude'].intersection(env):
+            return True
+    return False
+
+
+def _kill(p):
+    if p.poll() is not None:
+        return
+    try:
+        if os.name == 'nt':
+            p.kill()
+        else:
+            os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        p.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_status(exe, agent, home):
+    return _run_local(exe, agent, home, _STATUS_ARGS[agent])
+
+
+def _run_local(exe, agent, home, args, *, max_bytes=_STATUS_MAX, timeout=_STATUS_TIMEOUT, extra_env=None):
+    allowed = {k.upper() for k in _LOCAL_ENV}
+    env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
+    env.update(HOME=str(home), USERPROFILE=str(home), NO_COLOR='1', DISABLE_TELEMETRY='1',
+               CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1')
+    if extra_env:
+        env.update(extra_env)
+    with tempfile.TemporaryDirectory(prefix='agenthub-status-') as neutral:
+        p = subprocess.Popen([exe, *args], cwd=neutral, env=env,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT if agent == 'codex' else subprocess.DEVNULL, bufsize=0,
+                             start_new_session=os.name != 'nt',
+                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        out = queue.Queue(maxsize=1)
+
+        def collect():
+            data = bytearray()
+            try:
+                while len(data) <= max_bytes:
+                    block = p.stdout.read(min(4096, max_bytes + 1 - len(data)))
+                    if not block:
+                        break
+                    data.extend(block)
+            except OSError:
+                out.put(None)
+                return
+            out.put(bytes(data))
+
+        threading.Thread(target=collect, daemon=True).start()
+        try:
+            try:
+                data = out.get(timeout=timeout)
+                if data is None:
+                    return None, b'', 'offline-check-unavailable'
+                if len(data) > max_bytes:
+                    return None, b'', 'output-limit'
+                return p.wait(timeout=1), data, None
+            except (queue.Empty, subprocess.TimeoutExpired):
+                return None, b'', 'timed-out'
+        finally:
+            _kill(p)
+            p.stdout.close()
+
+
+def _parse_status(agent, code, output, home=None, *, now=None):
+    try:
+        text = output.decode('utf-8', errors='strict')
+        if agent == 'codex':
+            lines = {row.strip() for row in text.splitlines()}
+            if code == 0 and 'Logged in using ChatGPT' in lines:
+                return 'signed-in', 'vendor-status'
+            if code == 1 and 'Not logged in' in lines:
+                return 'signed-out', 'vendor-status'
+            if code == 0 and any(row.startswith(('API key configured', 'Logged in using ')) for row in lines):
+                return 'unknown', 'provider-configured'
+        elif agent == 'claude':
+            doc = json.loads(text)
+            if isinstance(doc, dict) and type(doc.get('loggedIn')) is bool:
+                mode = doc.get('authMethod')
+                config=doc.get('configDirectory')
+                if home is not None and config is not None:
+                    if not isinstance(config,str) or not Path(config).is_absolute():
+                        return 'unknown', 'unrecognized-status'
+                    if os.path.normcase(os.path.normpath(config))!=os.path.normcase(str(home/'.claude')):
+                        return 'unknown', 'custom-profile'
+                if code == 0 and doc['loggedIn']:
+                    if mode!='claude.ai':
+                        return 'unknown', 'provider-configured'
+                    expiry=doc.get('loginExpiresAt')
+                    if expiry is not None:
+                        if not isinstance(expiry,str) or len(expiry)>64:
+                            return 'unknown', 'unrecognized-status'
+                        ends=datetime.fromisoformat(expiry[:-1]+'+00:00' if expiry.endswith('Z') else expiry)
+                        if ends.utcoffset() is None:
+                            return 'unknown', 'unrecognized-status'
+                        if ends<=(now or datetime.now(timezone.utc)):
+                            return 'unknown', 'session-expired'
+                    return 'signed-in', 'vendor-status'
+                if code == 1 and not doc['loggedIn'] and mode in (None, 'none'):
+                    return 'signed-out', 'vendor-status'
+    except (ValueError, RecursionError, OverflowError):
+        pass
+    return 'unknown', 'unrecognized-status'
+
+
+def probe_target(agent, executable, home, enabled):
+    """Choose whether an account check is possible, without running a CLI."""
+    if not executable:
+        return None, 'absent-cli'
+    if not enabled:
+        return None, 'policy-disabled'
+    if agent not in _STATUS_ARGS:
+        return None, 'vendor-only'
+    if _CREDENTIAL_ENV[agent].intersection(os.environ):
+        return None, 'external-auth'
+    key, default = _PROFILE[agent]
+    try:
+        if os.environ.get(key) and Path(os.environ[key]).expanduser().resolve() != (home / default).resolve():
+            return None, 'custom-profile'
+        if agent == 'claude' and _claude_uses_helper(home):
+            return None, 'external-auth'
+        target = core.native_probe_executable(agent, home, executable)
+        return (target, None) if target else (None, 'unverified-executable-location')
+    except (OSError, ValueError, core.HubError):
+        return None, 'offline-check-unavailable'
+
+
+def _auth(agent, executable, home, enabled):
+    target, reason = probe_target(agent, executable, home, enabled)
+    if not target:
+        return 'unknown', reason
+    try:
+        code, output, error = _run_status(target, agent, home)
+    except (OSError, ValueError, core.HubError):
+        return 'unknown', 'offline-check-unavailable'
+    if error:
+        return 'unknown', error
+    return _parse_status(agent, code, output, home)
+
+
+def _inventory(h, agent):
+    managed = []
+    found = 0
+    try:
+        ledger = core.load(h.ledger, {})
+        h._validate_ledger(ledger)
+        prefix = core.ADAPTERS[agent][2] + '/'
+        for path, entry in sorted(ledger.items()):
+            if entry['agent'] != agent or entry['kind'] != 'skill' or not path.startswith(prefix):
+                continue
+            parts = path[len(prefix):].split('/')
+            if len(parts) != 2 or parts[1] != 'SKILL.md':
+                continue
+            found += 1
+            if found > _INVENTORY_MAX:
+                break
+            try:
+                source = core.safe_path(h.home, path)
+                if core.sha(_short_regular(source, _SKILL_MAX)) == entry['hash']:
+                    managed.append({'kind': 'skill', 'name': parts[0], 'path': '~/' + path})
+            except (OSError, ValueError, core.HubError):
+                continue
+    except (OSError, ValueError, core.HubError, KeyError, TypeError):
+        return {'status': 'unknown', 'managed': [], 'truncated': False,
+                'note': 'De lokale AgentHub-lijst is niet beschikbaar.'}
+    return {'status': 'local-only', 'managed': managed, 'truncated': found > _INVENTORY_MAX,
+            'note': 'Alleen gecontroleerde, door AgentHub geplaatste skillbestanden. Wat de AI-app echt laadt en welke plugins actief zijn, is niet geverifieerd.'}
+
+
+def read(h, agent, *, probe_auth=True):
+    core.require(isinstance(agent, str) and agent in core.ADAPTERS, 'Onbekende AI-app.')
+    core.require(type(probe_auth) is bool, 'Ongeldige statuscontrole.')
+    executable = core.native_executable(agent, h.home)
+    auth, reason = _auth(agent, executable, Path(h.home), probe_auth)
+    return {'agent': agent, 'installed': bool(executable), 'auth': auth,
+            'auth_reason': reason, 'inventory': _inventory(h, agent)}

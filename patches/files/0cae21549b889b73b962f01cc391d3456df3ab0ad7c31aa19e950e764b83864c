@@ -1,0 +1,456 @@
+"""Automatic routing: one managed block in an AI app's own global instruction file.
+
+The block tells the app to pick a fitting skill by itself, to load plugins and tools
+only when a task needs them, and to keep token use down. Only files that the app's
+documentation names as always-loaded user instructions are touched. Text outside the
+block is never changed, and the previous file is kept as a backup first.
+
+The file is the one the app itself reads, wherever a setting put its folder (app_homes).
+Grok Build and Muse Code also read the Claude Code (Muse: or Codex) file; when that file
+already holds the block, AgentHub writes nothing for them, so no rule is read twice and
+no own file cuts them off from the user's rules.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import tomllib
+from datetime import datetime, timedelta
+
+import app_homes
+import install as core
+
+BEGIN, END = b'<!-- AGENTHUB:BEGIN -->', b'<!-- AGENTHUB:END -->'
+# Documented user-level files, as default paths (app_homes finds the real folder).
+FILES = {
+    'codex': '.codex/AGENTS.md',
+    'claude': '.claude/CLAUDE.md',
+    # Antigravity drops rule files without valid frontmatter; this file is AgentHub's own.
+    'antigravity': '.gemini/config/rules/agenthub.md',
+    # Grok loads every .md in its rules folder; this file is AgentHub's own.
+    'grok-desktop': '.grok/rules/agenthub.md',
+    'muse': '.config/muse/AGENTS.md',
+    # JetBrains Junie: the documented global guidelines.
+    'junie': '.junie/AGENTS.md',
+}
+APPS = tuple(FILES)
+OWN_FILE = {'antigravity': ('---\ntrigger: always_on\ndescription: "Hoe je skills en plugins kiest en zuinig met tokens werkt. '
+                            'Geldt bij elke taak."\n---\n').encode('utf-8'), 'grok-desktop': b''}
+# Headers AgentHub wrote before.
+_OLD_HEADS = {'antigravity': (b'---\ntrigger: always_on\n---',)}
+NAMES = {'claude': 'Claude Code', 'codex': 'Codex'}
+_OFF = {'0', 'false', 'no', 'off'}
+# What each maker's own documentation says about skills, plugins and context (read 2026-12-22):
+# - Claude Code (code.claude.com/docs: memory, skills, costs): concrete rules in short markdown under 200
+#   lines; skill descriptions drop out of the list when it is full; a "Compact instructions" part.
+# - Codex (learn.chatgpt.com/docs: build-skills, pricing): since 0.176 the list shows skill names only;
+#   each MCP server adds context.
+# - Antigravity (antigravity.google/docs: rules, skills): one read returns at most 800 lines.
+# - Grok Build (docs.x.ai/build), Junie (junie.jetbrains.com/docs), Muse Code (dev.meta.ai/docs/muse-code):
+#   short, specific instructions; skills are chosen by their description.
+_SKILLS = ('Kijk vóór elke nieuwe taak welke beschikbare skill past, ook als de gebruiker er geen noemt.',
+           'Past de beschrijving van een skill bij de taak, open eerst de volledige SKILL.md en volg die.')
+_SKILLS_END = ('Passen er meerdere, kies de meest specifieke. Combineer skills alleen als de taak ze allebei nodig heeft.',
+               'Past er geen, werk dan zonder skill.')
+_PLUGINS = ('Gebruik een geïnstalleerde plugin, MCP-server of tool alleen als de taak erom vraagt.',)
+_TOKENS = ('Zoek eerst gericht en lees alleen de bestanden en regels die je nodig hebt.',
+           'Lees niet opnieuw wat al in het gesprek staat, en herhaal die uitvoer niet.',
+           'Toon van lange test- en loguitvoer alleen de fouten en de samenvatting, tenzij je meer nodig hebt.',
+           'Houd antwoorden beknopt: het resultaat, het bewijs en wat nog openstaat.')
+_EXTRA = {
+    'claude': {'Skills kiezen': ('Staat er bij een skill geen beschrijving, beoordeel dan de naam en open bij twijfel SKILL.md.',),
+               'Compact instructions': ('Bewaar bij het samenvatten de opdracht, besluiten, gewijzigde bestanden, '
+                                        'testresultaten en open punten.',)},
+    'codex': {'Skills kiezen': ('Je ziet mogelijk alleen de namen van skills. Kan een naam bij de taak passen, lees dan eerst '
+                                'de beschrijving bovenin SKILL.md en beslis daarna.',),
+              'Plugins en tools': ('Gebruik een MCP-server vooral voor informatie die niet in de projectmap staat.',)},
+    'antigravity': {'Skills kiezen': ('Lees SKILL.md tot het einde: één leesactie geeft hoogstens 800 regels.',)},
+}
+# The one text AgentHub 4.1.0 wrote for every app, by its hash: such a block may be renewed by itself.
+_EARLIER = {'d04e6b30bf5937f45f4a1c5c890a7acd5ff0ef23fb67863d0891d0c11563e91f'}
+AUTO_FILE = 'routing-auto.json'
+
+
+CUSTOM_HEAD = 'Eigen instructies van de gebruiker:'
+CUSTOM_MAX = 4000
+CUSTOM_FILE = 'custom-instructions.txt'
+BACKUPS = 'routing-backups'
+_BACKUP_NAME = re.compile(r'(?P<agent>[a-z-]+)-(?P<day>\d{8})-(?P<time>\d{6})(?:-\d{6})?\.md\Z')
+
+
+def _parts(agent):
+    extra = _EXTRA.get(agent, {})
+    parts = [('Werkwijze', None), ('Skills kiezen', _SKILLS + extra.get('Skills kiezen', ()) + _SKILLS_END),
+             ('Plugins en tools', _PLUGINS + extra.get('Plugins en tools', ())), ('Tokens besparen', _TOKENS)]
+    return parts + [(title, lines) for title, lines in extra.items() if title not in dict(parts)]
+
+
+def text(agent):
+    """The rules for this app, as short markdown."""
+    return '\n\n'.join('## ' + title + '\n' + (core.POLICY_BASELINE if lines is None else '\n'.join('- ' + x for x in lines))
+                       for title, lines in _parts(agent)).encode('utf-8')
+
+
+def rules(agent=None):
+    """The rules in titled parts for the Routering page; without an app: what every app gets."""
+    return [{'title': title, 'lines': [core.POLICY_BASELINE] if lines is None else list(lines)} for title, lines in _parts(agent)]
+
+
+def extra():
+    """What only one app is told, per app."""
+    return {agent: [{'title': title, 'lines': list(lines)} for title, lines in parts.items()] for agent, parts in _EXTRA.items()}
+
+
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _choices(h):
+    """What the user switched off, and the hashes of the rules AgentHub wrote. A file that cannot be
+    read counts as everything off: nothing is turned on by itself on a guess."""
+    path = core.safe_path(h.state, AUTO_FILE)
+    try:
+        data = core.read_file(path)
+        if data is None:
+            return {'off': [], 'sent': []}
+        doc = json.loads(data)
+        off, sent = doc['off'], doc['sent']
+        if isinstance(off, list) and isinstance(sent, list) and all(isinstance(x, str) for x in off + sent):
+            return {'off': [a for a in off if a in FILES], 'sent': sent[-50:]}
+    except (OSError, ValueError, KeyError, TypeError, core.HubError):
+        pass
+    return {'off': list(FILES), 'sent': []}
+
+
+def _save_choices(h, doc):
+    core.atomic(core.safe_path(h.state, AUTO_FILE), json.dumps(doc).encode('utf-8'))
+
+
+def turned_off(h, agent, off=True):
+    """Remember the user's choice; automatic routing never overrules it."""
+    doc = _choices(h)
+    if (agent in doc['off']) != off:
+        doc['off'] = [a for a in doc['off'] if a != agent] + ([agent] if off else [])
+        _save_choices(h, doc)
+
+
+def _ours(h, block):
+    """True when the block holds exactly rules AgentHub once wrote, with the user's current own instructions."""
+    custom = get_custom(h)
+    tail = ('\n\n' + CUSTOM_HEAD + '\n' + custom).encode('utf-8') if custom else b''
+    if tail:
+        if not block.endswith(tail):
+            return False
+        block = block[:-len(tail)]
+    return _sha(block) in _EARLIER or _sha(block) in _choices(h)['sent']
+
+
+def get_custom(h):
+    data = core.read_file(core.safe_path(h.state, CUSTOM_FILE)) or b''
+    try:
+        return data.decode('utf-8')
+    except UnicodeError:
+        return ''
+
+
+def _compose(agent, routing_on, custom):
+    """The text inside the block: routing first, then the user's own instructions."""
+    parts = [text(agent)] if routing_on else []
+    if custom:
+        parts.append((CUSTOM_HEAD + '\n' + custom).encode('utf-8'))
+    return b'\n\n'.join(parts) or None
+
+
+def _path(h, rel):
+    """A default path ('.claude/CLAUDE.md', where a setting may move it) or a home path as is ('~/...')."""
+    return core.safe_path(h.home, rel[2:]) if rel.startswith('~/') else app_homes.path(h, rel)
+
+
+def _shown(h, rel):
+    return rel if rel.startswith('~/') else app_homes.shown(h, rel)
+
+
+def _routing_block(path):
+    """True when the file holds AgentHub's block with the routing rules (not only own instructions)."""
+    try:
+        if not path.is_file():
+            return False
+        _, block = _split(core.read_file(path) or b'')
+    except (OSError, core.HubError):
+        return False
+    return block is not None and not block.startswith(CUSTOM_HEAD.encode('utf-8'))
+
+
+def _has_text(path):
+    try:
+        # Codex trims Unicode whitespace too (Rust str::trim).
+        return path.is_file() and bool((core.read_file(path) or b'').decode('utf-8', 'replace').strip())
+    except (OSError, core.HubError):
+        return path.is_file()  # Unreadable: Codex may still read it, never write around it silently.
+
+
+def _same_file(a, b):
+    return os.path.normcase(os.path.normpath(str(a))) == os.path.normcase(os.path.normpath(str(b)))
+
+
+def _has_block(path):
+    try:
+        return path.is_file() and BEGIN in (core.read_file(path) or b'')
+    except (OSError, core.HubError):
+        return False
+
+
+def _grok_reads_claude(h):
+    """Grok loads ~/.claude/CLAUDE.md unless the user switched that off."""
+    if str(app_homes.env(h).get('GROK_CLAUDE_AGENTS_ENABLED', '')).strip().lower() in _OFF:
+        return False
+    try:
+        config = app_homes.path(h, '.grok/config.toml')
+        doc = tomllib.loads(config.read_text(encoding='utf-8')) if config.is_file() else {}
+    except (OSError, ValueError, UnicodeError, core.HubError):
+        return True  # Grok's own default
+    compat = doc.get('compat')
+    claude = compat.get('claude') if isinstance(compat, dict) else None
+    return not (isinstance(claude, dict) and claude.get('agents') is False)
+
+
+def _route(h, agent):
+    """(file to write, app whose file this app already reads, why nothing may be written)."""
+    core.require(agent in FILES, 'Deze AI-app heeft geen bestand voor vaste instructies.')
+    if agent == 'codex':
+        # Codex reads only AGENTS.override.md when it holds text; an empty one is skipped.
+        override = '.codex/AGENTS.override.md'
+        return (override if _has_text(app_homes.path(h, override)) else FILES['codex']), None, None
+    # Grok and Muse read ~/.claude/CLAUDE.md (Muse also ~/.codex/AGENTS.md) as it is in the home
+    # folder. They read "via" that app only when its routing writes exactly that file.
+    literal = core.safe_path(h.home, '.claude/CLAUDE.md')
+    if (agent == 'grok-desktop' and _grok_reads_claude(h) and _same_file(literal, _writes(h, 'claude'))
+            and _routing_block(literal)):
+        return None, 'claude', None
+    if agent == 'muse':
+        for rel in ('.config/muse/AGENTS.md', '.config/muse/CLAUDE.md'):
+            if app_homes.path(h, rel).is_file():
+                return rel, None, None
+        # Without an own file, Muse reads the first of these two that exists.
+        for via, rel in (('claude', '.claude/CLAUDE.md'), ('codex', '.codex/AGENTS.md')):
+            path = core.safe_path(h.home, rel)
+            if not path.is_file():
+                continue
+            if not _same_file(path, _writes(h, via)):
+                return '~/' + rel, None, None  # The other app reads another file: write where Muse reads.
+            if _has_block(path):  # Muse reads that block as it is, also only own instructions.
+                return None, via, None
+            return None, None, (f'Muse Code leest nu jouw regels uit ~/{rel}. Een eigen Muse-bestand zou '
+                                f'die regels uitschakelen. Zet routering aan bij {NAMES[via]}; dan krijgt Muse die ook.')
+    return FILES[agent], None, None
+
+
+def _writes(h, agent):
+    """The file Claude Code's or Codex's routing writes."""
+    return _path(h, _route(h, agent)[0])
+
+
+def _read(h, rel):
+    path = _path(h, rel)
+    data = core.read_file(path) or b''
+    try:
+        data.decode('utf-8')
+    except UnicodeError:
+        raise core.HubError('Het instructiebestand is geen geldige tekst. Er is niets gewijzigd.')
+    start, end = data.count(BEGIN), data.count(END)
+    core.require(start == end <= 1 and (not start or data.index(BEGIN) < data.index(END)),
+                 'Het AgentHub-blok in het instructiebestand is buiten AgentHub gewijzigd. Er is niets gewijzigd.')
+    return path, data
+
+
+def _split(data):
+    """The file without AgentHub's block, and the block's text (or None)."""
+    if BEGIN not in data:
+        return data, None
+    i, j = data.index(BEGIN), data.index(END) + len(END)
+    before, after = data[:i], data[j:]
+    if before.endswith(b'\n'): before = before[:-1]
+    if after.startswith(b'\n'): after = after[1:]
+    return before + after, data[i + len(BEGIN):j - len(END)].strip(b'\r\n')
+
+
+def status(h, agent):
+    if agent not in FILES:
+        return {'supported': False, 'enabled': False, 'current': False}
+    try:
+        rel, via, blocked = _route(h, agent)
+        if via:
+            # The other app's block is read here too; an old own file of this app would double it.
+            other = status(h, via)
+            return other | {'via': via, 'current': not _has_block(app_homes.path(h, FILES[agent]))}
+        if blocked:
+            return {'supported': True, 'enabled': False, 'current': True, 'via': None, 'blocked': blocked,
+                    'file': app_homes.shown(h, FILES[agent])}
+        _, data = _read(h, rel)
+    except core.HubError as error:
+        return {'supported': True, 'enabled': False, 'current': False, 'via': None, 'error': str(error)}
+    _, block = _split(data)
+    custom_only = block is not None and block.startswith(CUSTOM_HEAD.encode('utf-8'))
+    enabled = block is not None and not custom_only
+    # A block from an older AgentHub: auto() renews it when nobody changed it, else the user clicks "Werk bij".
+    outdated = enabled and not (block + b'\n').startswith(text(agent) + b'\n')
+    return {'supported': True, 'enabled': enabled, 'outdated': outdated,
+            'custom': block is not None and CUSTOM_HEAD.encode('utf-8') in block,
+            'current': block == _compose(agent, enabled, get_custom(h)), 'via': None, 'blocked': None,
+            'file': _shown(h, rel)}
+
+
+def _backup(h, agent, data):
+    # Two backups in one clock tick (Windows' clock is coarse) must not share a name: the later
+    # one moves on by a microsecond, so both stay and the newest still sorts first.
+    when = datetime.now()
+    while True:
+        target = core.safe_path(h.state, BACKUPS + '/' + agent + '-' + when.strftime('%Y%m%d-%H%M%S-%f') + '.md')
+        if not target.exists():
+            break
+        when += timedelta(microseconds=1)
+    core.atomic(target, data)
+
+
+def _write(h, agent, routing_on):
+    rel, via, blocked = _route(h, agent)
+    core.require(not blocked, (blocked or '') + ' Er is niets gewijzigd.')
+    if via:
+        # Read through the other app: only an old own block of this app is removed.
+        if _has_block(app_homes.path(h, FILES[agent])):
+            _write_file(h, agent, FILES[agent], False, b'')
+        return status(h, agent)
+    _write_file(h, agent, rel, routing_on, get_custom(h))
+    return status(h, agent)
+
+
+def _write_file(h, agent, rel, routing_on, custom):
+    path, old = _read(h, rel)
+    rest, _ = _split(old)
+    body = _compose(agent, routing_on, custom)
+    block = b'\n' + BEGIN + b'\n' + body + b'\n' + END + b'\n' if body else None
+    if agent in OWN_FILE and rel == FILES[agent]:
+        core.require(rest.strip() in (b'', OWN_FILE[agent].strip(), *_OLD_HEADS.get(agent, ())), 'Dit regelbestand is buiten AgentHub gewijzigd. Er is niets gewijzigd.')
+        new = OWN_FILE[agent] + block.lstrip(b'\n') if block else None
+    else:
+        new = (rest.rstrip(b'\n') + b'\n' if rest.strip() else b'') + block if block else rest
+    if (new or b'') != old:
+        if old:
+            _backup(h, agent, old)
+        core.atomic(path, new, core.mode(path) or 0o644)
+    if routing_on:
+        doc, sent = _choices(h), _sha(text(agent))
+        if sent not in doc['sent']:
+            doc['sent'].append(sent); _save_choices(h, doc)
+
+
+def set_enabled(h, agent, enabled, confirmed):
+    core.require(confirmed is True and type(enabled) is bool, 'Bevestig de wijziging.')
+    result = _write(h, agent, enabled)
+    turned_off(h, agent, not enabled)
+    return result
+
+
+def auto(h, agents, confirmed):
+    """Routing and token saving on in every allowed app, and AgentHub's own older rules renewed.
+    An app the user switched off, a file somebody else changed and an unreadable file stay as they are."""
+    core.require(confirmed is True, 'Bevestig de wijziging.')
+    core.require(isinstance(agents, list) and all(a in FILES for a in agents), 'Ongeldige apps.')
+    out = {'on': [], 'updated': [], 'left': []}
+    # Claude Code and Codex first: Grok and Muse may read the file written for them.
+    for agent in sorted(set(agents) - set(_choices(h)['off']), key=lambda a: (a not in ('claude', 'codex'), APPS.index(a) if a not in ('claude', 'codex') else a)):
+        try:
+            now = status(h, agent)
+            if now.get('error') or now.get('blocked'):
+                out['left'].append(agent); continue
+            if now.get('via'):
+                if not now['current']:  # Only its own old block, which doubles the other app's rules.
+                    _write(h, agent, True); out['updated'].append(agent)
+                continue
+            if not now['enabled']:
+                _write(h, agent, True); out['on'].append(agent)
+            elif now['outdated']:
+                _, data = _read(h, _route(h, agent)[0])
+                if _ours(h, _split(data)[1]):
+                    _write(h, agent, True); out['updated'].append(agent)
+                else:
+                    out['left'].append(agent)
+        except (OSError, core.HubError):  # One damaged or locked file does not stop the other apps.
+            out['left'].append(agent)
+    return out
+
+
+def set_custom(h, value, agents, confirmed):
+    """Save the user's own instructions and put them in the block of each given app."""
+    core.require(confirmed is True, 'Bevestig de wijziging.')
+    core.require(isinstance(value, str), 'Ongeldige instructies.')
+    value = value.replace('\r\n', '\n').strip()
+    core.require(len(value) <= CUSTOM_MAX, f'Eigen instructies mogen hoogstens {CUSTOM_MAX} tekens zijn.')
+    core.require('AGENTHUB:' not in value.upper(), 'Eigen instructies mogen geen AgentHub-markering bevatten.')
+    core.require(not re.search(r'[\x00-\x08\x0b-\x1f\x7f]', value), 'Eigen instructies bevatten ongeldige tekens.')
+    core.require(isinstance(agents, list), 'Ongeldige apps.')
+    core.atomic(core.safe_path(h.state, CUSTOM_FILE), value.encode('utf-8'))
+    apps, skipped = {}, {}
+    # Claude Code and Codex first: Grok and Muse may read the file written for them.
+    for agent in sorted(agents, key=lambda a: a not in ('claude', 'codex')):
+        if agent not in FILES:
+            continue
+        now = status(h, agent)
+        via = now.get('via')
+        if via and (via not in apps or via in skipped):
+            skipped[agent] = (f'Leest de instructies uit het bestand van {NAMES[via]}; '
+                              f'sta {NAMES[via]} toe in AgentHub om ze daar te bewaren.')
+        elif via:
+            pass  # Already in the other app's file, written above.
+        elif now.get('blocked'):
+            skipped[agent] = now['blocked']
+        elif now.get('error'):
+            skipped[agent] = now['error']
+        elif now['outdated']:
+            skipped[agent] = 'Werk het AgentHub-blok eerst bij; daarna komen je instructies erin.'
+        else:
+            try:
+                now = _write(h, agent, now['enabled'])
+            except core.HubError as error:  # One damaged file does not stop the other apps.
+                skipped[agent] = str(error)
+        apps[agent] = now
+    return {'text': value, 'apps': apps, 'skipped': skipped}
+
+
+def preview(h, agent):
+    """What the block will say with routing on, without writing anything."""
+    rel, via, _ = _route(h, agent)
+    shown = _shown(h, rel) if rel else status(h, via)['file']
+    return {'file': shown, 'via': via, 'text': _compose(agent, True, get_custom(h)).decode('utf-8')}
+
+
+def backups(h, agent):
+    """The 5 newest copies AgentHub made of this app's instruction file."""
+    core.require(agent in FILES, 'Deze AI-app heeft geen bestand voor vaste instructies.')
+    folder = core.safe_path(h.state, BACKUPS)
+    rows = []
+    for p in folder.iterdir() if folder.is_dir() else ():
+        m = _BACKUP_NAME.fullmatch(p.name)
+        if m and m['agent'] == agent and p.is_file() and not p.is_symlink():
+            d, t = m['day'], m['time']
+            rows.append({'name': p.name, 'date': f'{d[:4]}-{d[4:6]}-{d[6:]}T{t[:2]}:{t[2:4]}:{t[4:]}'})
+    return sorted(rows, key=lambda r: r['name'], reverse=True)[:5]
+
+
+def restore(h, agent, name, confirmed):
+    """Put a backup back; the file as it is now is backed up first."""
+    core.require(confirmed is True, 'Bevestig het terugzetten.')
+    core.require(isinstance(name, str) and name in {r['name'] for r in backups(h, agent)}, 'Deze reservekopie bestaat niet.')
+    data = core.read_file(core.safe_path(h.state, BACKUPS + '/' + name)) or b''
+    rel, via, blocked = _route(h, agent)
+    core.require(rel is not None, blocked or f'Deze app leest de regels van {NAMES.get(via, via)}; zet daar terug.')
+    path = _path(h, rel)
+    old = core.read_file(path) or b''
+    if old:
+        _backup(h, agent, old)
+    core.atomic(path, data, core.mode(path) or 0o644)
+    result = status(h, agent)
+    turned_off(h, agent, not result['enabled'])
+    return result

@@ -1,0 +1,107 @@
+"""List the skills in each AI app's personal skills folder, without launching the app."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import stat
+
+import app_homes
+import install as core
+
+PROFILES = {
+    'codex': ('Codex', '.agents/skills', 'https://learn.chatgpt.com/docs/build-skills', True),
+    'claude': ('Claude Code', '.claude/skills', 'https://code.claude.com/docs/en/skills', True),
+    'muse': ('Muse Code', '.config/muse/skills', 'https://dev.meta.ai/docs/muse-code/extending#skills', False),
+    'antigravity': ('Antigravity', '.gemini/config/skills', 'https://antigravity.google/docs/skills', False),
+    'grok-desktop': ('Grok Build · Agents Window', '.cursor/skills', 'https://docs.grok.com/build/agents-window/skills', False),
+    # JetBrains Junie, in every JetBrains IDE and as a CLI.
+    'junie': ('Junie', '.junie/skills', 'https://junie.jetbrains.com/docs/agent-skills.html', False),
+}
+SLUG = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*\Z', re.ASCII)
+MANAGED = b'<!-- AGENTHUB-PERSONAL-SKILL:'
+MARKER = re.compile(rb'\n\n<!-- AGENTHUB-PERSONAL-SKILL:([a-f0-9]{64}) -->\n\Z')
+MAX_SKILL = 24_000
+MAX_ROWS = 150
+
+
+def ensure_name(provider, name):
+    core.require(isinstance(name, str) and len(name) <= 64 and SLUG.fullmatch(name)
+                 and core.native_skill_name_supported(provider, name),
+                 'Kies een korte skillnaam met kleine letters, cijfers en streepjes.')
+    core.safe_relative(name)
+
+
+def root_for(h, provider):
+    """The skills folder the app itself reads, also when a setting moved its folder."""
+    core.require(provider in PROFILES, 'Deze app heeft geen ondersteunde desktopskillmap.')
+    home = h.home
+    core.require(home.is_absolute() and home == home.resolve(strict=True) and home.is_dir()
+                 and not (getattr(home.lstat(), 'st_file_attributes', 0) & 0x400),
+                 'De persoonlijke profielmap is niet rechtstreeks bereikbaar.')
+    root = app_homes.path(h, PROFILES[provider][1])
+    core.require(not root.exists() or root.is_dir(), 'De skillmap is geen gewone map.')
+    return root
+
+
+def read_skill(h, provider, name, root):
+    ensure_name(provider, name)
+    folder = core.safe_path(root, name)
+    file = core.safe_path(root, name + '/SKILL.md')
+    if not folder.exists():
+        return folder, file, None, None
+    if not folder.is_dir() or not file.is_file():
+        return folder, file, None, None
+    info = file.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_SKILL + 160:
+        return folder, file, None, None
+    raw = core.read_file(file)
+    if raw is None or len(raw)>MAX_SKILL + 160:
+        return folder, file, None, None
+    match = MARKER.search(raw)
+    if not match or raw.count(MANAGED) != 1 or core.sha(raw[:match.start()]).encode() != match[1]:
+        return folder, file, raw, None
+    try:
+        # Never take ownership of an extension bundle or a modified skill folder.
+        if next((p for p in folder.iterdir() if p.name != 'SKILL.md'), None) is not None:
+            return folder, file, raw, None
+        before = raw[:match.start()].decode('utf-8')
+        if core.skill_metadata(before.encode('utf-8'))[0] != name:
+            return folder, file, raw, None
+    except (UnicodeError, OSError, core.HubError):
+        return folder, file, raw, None
+    return folder, file, raw, before
+
+
+def inventory(h, provider):
+    root = root_for(h, provider)
+    rows = []
+    count = 0
+    truncated = False
+    if root.exists():
+        for path in root.iterdir():
+            count += 1
+            if count > 1000 or len(rows) >= MAX_ROWS:
+                truncated = True
+                break
+            if not SLUG.fullmatch(path.name):
+                continue
+            try:
+                _, _, raw, managed = read_skill(h, provider, path.name, root)
+            except (OSError, ValueError, core.HubError):
+                continue
+            if raw is not None:
+                # The skill's own one-line description, so a list can say what each skill does.
+                rows.append({'name': path.name, 'managed': managed is not None, 'description': core.skill_description(raw)})
+    return {'skills': sorted(rows, key=lambda x:x['name']), 'truncated':truncated}
+
+
+def list_for_desktop(h, provider, can_write):
+    core.require(provider in PROFILES, 'Deze app heeft geen ondersteunde desktopskillmap.')
+    try:
+        return inventory(h, provider) | {'status':'available','can_write':can_write}
+    except (OSError, core.HubError):
+        status = 'unavailable'
+    # Never present an unread directory as an empty successful list. Strip raw
+    # filesystem error details; read and mutation operations retain their checks.
+    return {'skills':[],'truncated':False,'status':status,'can_write':False}

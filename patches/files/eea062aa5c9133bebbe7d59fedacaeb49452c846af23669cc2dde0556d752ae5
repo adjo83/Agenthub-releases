@@ -1,0 +1,387 @@
+"""Plugins in a GitHub repository, and installing them through each AI app's own CLI.
+
+A plugin is a package of skills that may also bring commands, agents, hooks and MCP
+servers. AgentHub reads what a plugin contains from the file list it already has, and
+installs it with the app's own documented commands, so the result is the same as
+typing them yourself.
+"""
+from __future__ import annotations
+
+import base64
+import concurrent.futures
+import json
+import os
+import re
+import subprocess
+import tempfile
+import threading
+import tomllib
+from pathlib import Path
+
+import agent_readiness
+import install as core
+
+NAME = re.compile(r'[a-z0-9][a-z0-9._-]{0,63}\Z', re.I)
+# One folder name in a plugin path: no spaces, no leading dash or dot, nothing a CLI could read as an option.
+SEGMENT = re.compile(r'[A-Za-z0-9_][A-Za-z0-9._-]{0,99}\Z')
+_MANIFEST_MAX = 256 * 1024
+
+
+def _read_manifest(repo, commit, path):
+    """The manifest file of this exact commit: from the download AgentHub already has, else one request."""
+    key = (core.repo_name(repo).casefold(), commit)
+    cache = core._CLONES.get(key)
+    node = next((n for n in core.remote_tree(repo, commit) if n.get('path') == path and n.get('type') == 'blob'), None)
+    core.require(node is not None and core.PIN.fullmatch(node.get('sha', '')), 'Pluginmanifest niet gevonden.')
+    if cache is not None and cache.is_dir():
+        try:
+            return core._read_blobs(cache, [node['sha']])[node['sha']][:_MANIFEST_MAX + 1]
+        except (core.HubError, OSError, ValueError):
+            pass
+    raw = core.github_api('repos/' + core.repo_name(repo) + '/contents/' + path, {'ref': commit})
+    core.require(isinstance(raw, dict) and raw.get('encoding') == 'base64' and isinstance(raw.get('content'), str),
+                 'Pluginmanifest niet leesbaar.')
+    return base64.b64decode(raw['content'])[:_MANIFEST_MAX + 1]
+
+
+def _json(data):
+    core.require(len(data) <= _MANIFEST_MAX, 'Pluginmanifest te groot.')
+    try:
+        doc = json.loads(data.decode('utf-8'))
+    except (ValueError, UnicodeError, RecursionError):
+        raise core.HubError('Pluginmanifest is geen geldige JSON.') from None
+    core.require(isinstance(doc, dict), 'Onbekend pluginmanifest.')
+    return doc
+
+
+def _text(value, limit):
+    return value[:limit] if isinstance(value, str) else ''
+
+
+def _local_path(source, root):
+    """A plugin folder inside this repository, or None when the source points elsewhere."""
+    if isinstance(source, str) and root and not source.startswith('./') and NAME.fullmatch(source):
+        source = './' + root.removeprefix('./').strip('/') + '/' + source
+    if not isinstance(source, str) or not source.startswith('./'):
+        return None
+    core.require('\\' not in source, 'Ongeldig pluginpad.')
+    parts = [p for p in source[2:].split('/') if p not in ('', '.')]
+    # A hidden folder such as .claude is allowed; '..', spaces and a leading dash are not.
+    core.require(parts and all(p != '..' and SEGMENT.fullmatch(p.removeprefix('.')) for p in parts), 'Ongeldig pluginpad.')
+    return '/'.join(parts)
+
+
+def _contents(paths, prefix, declared=None):
+    """What a plugin brings, from its files and from what its manifest entry declares inline."""
+    declared = declared if isinstance(declared, dict) else {}
+    base = prefix + '/' if prefix else ''
+    inside = [p for p in paths if p.startswith(base)]
+    rel = [p[len(base):] for p in inside]
+    modules = sorted(base + r[:-len('/SKILL.md')] for r in rel if r.endswith('/SKILL.md'))
+    return {
+        'counts': {
+            'skills': len(modules),
+            'commands': sum(r.startswith('commands/') and r.endswith('.md') for r in rel),
+            'agents': sum(r.startswith('agents/') and r.endswith('.md') for r in rel),
+            'hooks': int('hooks/hooks.json' in rel or bool(declared.get('hooks'))),
+            'mcp': int('.mcp.json' in rel or 'mcp.json' in rel or bool(declared.get('mcpServers'))),
+        },
+        'modules': modules,
+        # Its own plugin.json may declare hooks or MCP servers that AgentHub did not read.
+        'manifest': any(r in rel for r in ('.claude-plugin/plugin.json', 'plugin.json', '.codex-plugin/plugin.json')),
+    }
+
+
+LABELS = {'codex': 'Codex', 'claude': 'Claude Code', 'antigravity': 'Antigravity',
+          'grok-desktop': 'Grok Build', 'muse': 'Muse Code', 'junie': 'Junie'}
+CLAUDE_MARKET = '.claude-plugin/marketplace.json'
+ANTIGRAVITY_MANIFESTS = ('plugin.json', '.antigravity-plugin/plugin.json')
+
+
+def _targets(layout):
+    """Which apps can install this plugin with their own CLI, and why not otherwise."""
+    no = lambda reason: {'supported': False, 'reason': reason}
+    yes = {'supported': True, 'reason': ''}
+    market = layout['kind'] == 'marketplace'
+    loose = 'kies losse skills.'
+    return {
+        'claude': yes if market and CLAUDE_MARKET in layout['manifests'] else
+        no('Claude Code installeert plugins alleen uit een markt in Claude-formaat; ' + loose),
+        'codex': yes if market else no('Codex installeert plugins alleen uit een markt; ' + loose),
+        'grok-desktop': yes,
+        'antigravity': (yes if any(m in ANTIGRAVITY_MANIFESTS for m in layout['manifests']) else
+                        no('Deze plugin heeft geen manifest dat Antigravity leest; ' + loose)) if not market else
+        no('Antigravity installeert alleen een repository die zelf één plugin is; ' + loose),
+        'muse': no('Muse Code heeft geen officiële plugininstallatie; ' + loose),
+        'junie': no('Junie installeert geen plugins uit een repository; ' + loose),
+    }
+
+
+def repo_plugins(repo, commit):
+    repo = core.repo_name(repo)
+    core.require(isinstance(commit, str) and core.PIN.fullmatch(commit), 'Ongeldige versie.')
+    paths = [n['path'] for n in core.remote_tree(repo, commit) if n.get('type') == 'blob' and isinstance(n.get('path'), str)]
+    layout = core.plugin_layout(paths)
+    if layout['kind'] is None:
+        return {'repo': repo, 'marketplace': None, 'plugins': []}
+    doc = _json(_read_manifest(repo, commit, layout['manifests'][0]))
+    if layout['kind'] == 'plugin':
+        name = doc.get('name') if isinstance(doc.get('name'), str) and NAME.fullmatch(doc['name']) else repo.split('/')[1]
+        return {'repo': repo, 'marketplace': None, 'plugins': [
+            {'name': name, 'description': _text(doc.get('description'), 400), 'path': '', 'installable': True, 'reason': '',
+             'targets': _targets(layout)} | _contents(paths, '', doc) | {'manifest': False}]}
+    market = doc.get('name') if isinstance(doc.get('name'), str) and NAME.fullmatch(doc['name']) else None
+    meta = doc.get('metadata') if isinstance(doc.get('metadata'), dict) else {}
+    root = meta.get('pluginRoot') if isinstance(meta.get('pluginRoot'), str) else ''
+    entries = doc.get('plugins') if isinstance(doc.get('plugins'), list) else []
+    plugins, names = [], set()
+    for entry in entries[:200]:
+        if not isinstance(entry, dict) or not isinstance(entry.get('name'), str) or not NAME.fullmatch(entry['name']):
+            continue
+        # One plugin per name, like the apps themselves: the first entry wins.
+        if entry['name'].casefold() in names:
+            continue
+        names.add(entry['name'].casefold())
+        row = {'name': entry['name'], 'description': _text(entry.get('description'), 400), 'path': None,
+               'installable': False, 'reason': '', 'counts': {}, 'modules': [], 'targets': {}, 'manifest': False}
+        try:
+            path = _local_path(entry.get('source'), root)
+        except core.HubError:
+            row['reason'] = 'Het pad van deze plugin is ongeldig.'
+            plugins.append(row)
+            continue
+        if path is None:
+            row['reason'] = 'Deze plugin staat in een andere repository; AgentHub installeert alleen plugins uit deze collectie.'
+        elif not any(p.startswith(path + '/') for p in paths):
+            row['reason'] = 'De map van deze plugin ontbreekt in de collectie.'
+        else:
+            row.update(path=path, installable=market is not None,
+                       reason='' if market else 'De markt van deze collectie heeft geen geldige naam.')
+            row.update(_contents(paths, path, entry), targets=_targets(layout))
+        plugins.append(row)
+    return {'repo': repo, 'marketplace': market, 'plugins': plugins}
+
+
+# Installing ---------------------------------------------------------------
+
+_TIMEOUT = 180
+_OUTPUT_MAX = 64 * 1024
+_EXTRA_ENV = {'DISABLE_AUTOUPDATER': '1', 'AGY_CLI_DISABLE_AUTO_UPDATE': 'true', 'NO_COLOR': '1',
+              'DISABLE_TELEMETRY': '1'}
+
+
+def _stop_tree(p):
+    """End the CLI and everything it started (git, a helper), so nothing keeps running or holds the output."""
+    if os.name == 'nt':
+        taskkill = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'taskkill.exe'
+        try:
+            subprocess.run([str(taskkill), '/T', '/F', '/PID', str(p.pid)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        try:
+            os.killpg(p.pid, 9)
+        except OSError:
+            pass
+    try:
+        p.kill()
+    except OSError:
+        pass
+
+
+def _run(exe, agent, home, args, timeout):
+    """One CLI call without a shell, from an empty folder, with a small fixed environment.
+
+    Output is read by a thread and capped while reading. On a timeout the whole process tree is
+    stopped and the call returns at once, even if a child still holds the output open.
+    """
+    allowed = {k.upper() for k in agent_readiness._LOCAL_ENV}
+    env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
+    # Never wait for a password prompt from git: a hidden prompt would only end at the timeout.
+    env.update(HOME=str(home), USERPROFILE=str(home), GIT_TERMINAL_PROMPT='0', GCM_INTERACTIVE='never', **_EXTRA_ENV)
+    with tempfile.TemporaryDirectory(prefix='agenthub-plugin-', ignore_cleanup_errors=True) as neutral:
+        try:
+            p = subprocess.Popen([exe, *args], cwd=neutral, env=env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=os.name != 'nt',
+                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        except OSError:
+            return 127, b''
+        tail = bytearray()
+
+        def read():
+            try:
+                for block in iter(lambda: p.stdout.read1(4096), b''):
+                    tail.extend(block)
+                    del tail[:-_OUTPUT_MAX]
+            except (OSError, ValueError):
+                pass
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        try:
+            code = p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _stop_tree(p)
+            code = 124
+        reader.join(5)
+        return code, bytes(tail)
+
+
+def _native(path):
+    """A real program file (not a script) at an absolute path, or None."""
+    try:
+        source = Path(path).resolve(strict=True)
+        if source.suffix.lower() in ('.cmd', '.bat', '.js', '.ps1') or not source.is_file():
+            return None
+        with open(source, 'rb') as f:
+            magic = f.read(4)
+    except (OSError, ValueError, RuntimeError):
+        return None
+    ok = magic.startswith(b'MZ') if os.name == 'nt' else magic == b'\x7fELF' or magic[:2] in (b'\xcf\xfa', b'\xca\xfe')
+    return str(source) if ok else None
+
+
+def _find(agent, home):
+    """The app's own CLI, only from where its maker installs it."""
+    home = Path(home)
+    if agent in core.ADAPTERS:
+        found = core.native_probe_executable(agent, home, core.native_executable(agent, home))
+        if found or agent != 'codex' or os.name != 'nt':
+            return found
+        # Codex from npm: the launcher is a script; the program next to it is OpenAI's own binary.
+        package = home / 'AppData/Roaming/npm/node_modules/@openai/codex/node_modules/@openai'
+        for arch, triple in (('x64', 'x86_64'), ('arm64', 'aarch64')):
+            exe = package / f'codex-win32-{arch}/vendor/{triple}-pc-windows-msvc/bin/codex.exe'
+            if exe.is_file():
+                return _native(exe)
+        return None
+    if agent == 'grok-desktop':
+        name = 'grok.exe' if os.name == 'nt' else 'grok'
+        for folder in (*os.get_exec_path(), home / '.grok/bin', home / '.local/bin'):
+            if folder and Path(folder).is_absolute() and (Path(folder) / name).is_file():
+                return _native(Path(folder) / name)
+    return None
+
+
+def _message(out):
+    lines = [ln.strip() for ln in out.decode('utf-8', 'replace').splitlines() if ln.strip()]
+    text = lines[-1] if lines else 'De app gaf geen uitleg.'
+    return re.sub(r'[\x00-\x1f\x7f]', '', text)[:300]
+
+
+def _listed(run, exe, agent, home, wanted):
+    code, out = run(exe, agent, home, ('plugin', 'list', '--json'), _TIMEOUT)
+    if code != 0:
+        return None
+    try:
+        rows = json.loads(out.decode('utf-8'))
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+    key = 'id' if agent == 'claude' else 'name'
+    return isinstance(rows, list) and any(isinstance(r, dict) and r.get(key) == wanted for r in rows)
+
+
+def _claude_market(home, market, repo):
+    """True when Claude Code already knows this marketplace from this repository."""
+    try:
+        known = json.loads((Path(home) / '.claude/plugins/known_marketplaces.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    entry = known.get(market) if isinstance(known, dict) else None
+    if entry is None:
+        return False
+    source = entry.get('source') if isinstance(entry, dict) else None
+    same = isinstance(source, dict) and str(source.get('repo', '')).casefold() == repo.casefold()
+    core.require(same, f'Claude Code kent al een andere markt met de naam {market}. Niets gewijzigd.')
+    return True
+
+
+def _same_repo(source, repo):
+    text = str(source or '').strip().removesuffix('/').removesuffix('.git')
+    for prefix in ('https://github.com/', 'http://github.com/', 'git@github.com:', 'github.com/'):
+        if text.lower().startswith(prefix):
+            text = text[len(prefix):]
+    return text.casefold() == repo.casefold()
+
+
+def _codex_market(home, market, repo):
+    """True when Codex already has this marketplace from this repository (read from its config)."""
+    folder = Path(os.environ['CODEX_HOME']) if os.environ.get('CODEX_HOME') else Path(home) / '.codex'
+    try:
+        config = tomllib.loads((folder / 'config.toml').read_text(encoding='utf-8'))
+    except (OSError, ValueError, UnicodeError):
+        return False
+    markets = config.get('marketplaces') if isinstance(config.get('marketplaces'), dict) else {}
+    entry = markets.get(market)
+    if entry is None:
+        return False
+    core.require(isinstance(entry, dict) and _same_repo(entry.get('source'), repo),
+                 f'Codex kent al een andere markt met de naam {market}. Niets gewijzigd.')
+    return True
+
+
+def _install_one(run, exe, agent, home, repo, market, plugin):
+    """The documented commands of one app, in order. Returns (status, message)."""
+    name, path = plugin['name'], plugin['path']
+    step = lambda *args: run(exe, agent, home, args, _TIMEOUT)
+    if agent == 'claude':
+        wanted = f'{name}@{market}'
+        if _listed(run, exe, agent, home, wanted):
+            return 'present', 'Stond al in Claude Code.'
+        steps = [] if _claude_market(home, market, repo) else [('plugin', 'marketplace', 'add', repo)]
+        steps.append(('plugin', 'install', wanted, '--scope', 'user'))
+    elif agent == 'codex':
+        wanted = None
+        steps = [] if _codex_market(home, market, repo) else [('plugin', 'marketplace', 'add', repo, '--json')]
+        steps.append(('plugin', 'add', f'{name}@{market}', '--json'))
+    elif agent == 'grok-desktop':
+        wanted = name
+        if _listed(run, exe, agent, home, wanted):
+            return 'present', 'Stond al in Grok Build.'
+        steps = [('plugin', 'install', f'{repo}#{path}' if path else repo, '--trust')]
+    else:
+        wanted = name
+        if _listed(run, exe, agent, home, wanted):
+            return 'present', 'Stond al in Antigravity.'
+        steps = [('plugin', 'install', f'https://github.com/{repo}')]
+    for args in steps:
+        code, out = step(*args)
+        if code != 0:
+            return 'failed', _message(out) if code != 124 else 'De app reageerde niet binnen 3 minuten.'
+    if wanted is not None and not _listed(run, exe, agent, home, wanted):
+        return 'failed', f'{LABELS[agent]} meldt de plugin niet na de installatie.'
+    return 'installed', f'Geïnstalleerd in {LABELS[agent]}.'
+
+
+def install(h, repo, commit, plugin, agents, confirmed, *, runner=None, finder=None):
+    """Install one plugin with each chosen app's own CLI; apps run side by side."""
+    core.require(confirmed is True, 'Bevestig de installatie.')
+    core.require(isinstance(agents, list) and agents and len(agents) == len(set(agents))
+                 and all(a in LABELS for a in agents), 'Kies minstens één AI-app.')
+    core.require(isinstance(plugin, str) and NAME.fullmatch(plugin), 'Ongeldige pluginnaam.')
+    info = repo_plugins(repo, commit)
+    row = next((p for p in info['plugins'] if p['name'] == plugin), None)
+    core.require(row is not None, 'Deze plugin staat niet in de collectie.')
+    core.require(row['installable'], row['reason'] or 'Deze plugin kan niet worden geïnstalleerd.')
+    run, find = runner or _run, finder or _find
+
+    def one(agent):
+        target = row['targets'].get(agent, {'supported': False, 'reason': ''})
+        if not target['supported']:
+            return {'status': 'unsupported', 'message': target['reason']}
+        exe = find(agent, h.home)
+        if exe is None:
+            return {'status': 'failed', 'message': f'AgentHub vindt de opdrachtregel van {LABELS[agent]} niet.'}
+        try:
+            status, message = _install_one(run, exe, agent, h.home, info['repo'], info['marketplace'], row)
+        except core.HubError as e:
+            status, message = 'failed', str(e)
+        except Exception as e:  # One app's surprise never takes the other apps' results with it.
+            status, message = 'failed', 'Onverwachte fout: ' + type(e).__name__
+        return {'status': status, 'message': message}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(agents)) as pool:
+        results = dict(zip(agents, pool.map(one, agents)))
+    return {'repo': info['repo'], 'plugin': plugin, 'results': results}

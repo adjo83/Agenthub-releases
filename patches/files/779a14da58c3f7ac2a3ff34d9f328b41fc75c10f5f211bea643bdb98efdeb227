@@ -1,0 +1,2968 @@
+#!/usr/bin/env python3
+"""AgentHub: explicit, local, non-destructive management. Python 3.10+; no packages."""
+from __future__ import annotations
+import urllib.request, urllib.parse, urllib.error
+import datetime, math, unicodedata
+from functools import lru_cache
+import argparse, base64, contextlib, hashlib, io, json, marshal, os, re, shutil, stat, subprocess, sys, tarfile, tempfile, threading, time, zipfile
+from pathlib import Path, PurePosixPath
+
+ROOT = Path(__file__).resolve().parent
+ADAPTERS = {
+    'codex': ('codex', '.codex/AGENTS.md', '.agents/skills'),
+    'claude': ('claude', '.claude/CLAUDE.md', '.claude/skills'),
+    'antigravity': ('agy', '.gemini/config/rules/agenthub.md', '.gemini/config/skills'),
+}
+def native_skill_name_supported(agent, name):
+    # Anthropic reserves these personal skill names; registering files there
+    # would not make them usable and could collide with account-synced skills.
+    return agent != 'claude' or name.casefold() not in ('synced','anthropic-skills')
+
+def native_executable(agent, home, *, search_path=None, platform=None):
+    """Find a CLI launched from a terminal or a desktop with a minimal PATH."""
+    exe = ADAPTERS[agent][0]
+    home = Path(home)
+    platform = platform or sys.platform
+    search = os.get_exec_path() if search_path is None else search_path.split(os.pathsep)
+    # A project working directory is never a fallback for executable discovery.
+    dirs = [Path(p) for p in search if p and Path(p).is_absolute()]
+    if platform == 'win32':
+        dirs.extend((home/'AppData/Local'/exe/'bin', home/'AppData/Roaming/npm', home/'.local/bin'))
+        if agent=='codex':
+            dirs.append(home/'AppData/Local/Programs/OpenAI/Codex/bin')
+        names = (exe+'.exe', exe+'.cmd')
+    else:
+        dirs.append(home/'.local/bin')
+        if platform == 'darwin':
+            dirs.extend((Path('/opt/homebrew/bin'), Path('/usr/local/bin')))
+        names = (exe,)
+    for folder in dict.fromkeys(dirs):
+        for name in names:
+            found = shutil.which(str(folder/name))
+            if found:
+                return found
+    return None
+
+def native_probe_executable(agent, home, candidate):
+    """Allow diagnostic execution only from expected vendor-install locations.
+
+    Location and file type are a local execution safeguard, not code signing.
+    Arbitrary PATH entries and scripts may still be detected but never probed.
+    """
+    if not candidate:
+        return None
+    home = Path(home)
+    source = Path(candidate)
+    exe = ADAPTERS[agent][0]
+    direct = {home/'.local/bin'}
+    vendor = {
+        'codex': {home/'.codex/bin', home/'AppData/Local/Programs/OpenAI/Codex/bin'},
+        'claude': {home/'.local/share/claude/versions', home/'AppData/Local/Programs/Claude'},
+        'antigravity': {home/'.local/share/antigravity', home/'AppData/Local/agy/bin'},
+    }[agent]
+    if os.name == 'nt':
+        direct.add(home/'AppData/Local'/exe/'bin')
+    else:
+        direct.update((Path('/usr/bin'), Path('/usr/local/bin')))
+        if sys.platform == 'darwin':
+            direct.add(Path('/opt/homebrew/bin'))
+            for prefix in (Path('/opt/homebrew'),Path('/usr/local')):
+                vendor.update((prefix/'Cellar'/exe, prefix/'Caskroom'/exe))
+    direct = {p.absolute() for p in direct}
+    vendor = {p.absolute() for p in vendor}
+    if not source.is_absolute() or source.suffix.lower() in ('.cmd','.bat','.js','.ps1'):
+        return None
+    if source.parent not in direct and not any(source.is_relative_to(root) for root in vendor):
+        return None
+    try:
+        # Validate both the spelling and destination. Resolving a link into an
+        # arbitrary project or unlike installation tree does not confer trust.
+        resolved=source.resolve(strict=True)
+        if resolved.parent not in direct and not any(resolved.is_relative_to(root) for root in vendor):
+            return None
+        flags=os.O_RDONLY | getattr(os,'O_NONBLOCK',0) | getattr(os,'O_NOFOLLOW',0) | getattr(os,'O_BINARY',0)
+        with os.fdopen(os.open(resolved,flags),'rb') as binary:
+            if not stat.S_ISREG(os.fstat(binary.fileno()).st_mode):
+                return None
+            magic=binary.read(4)
+        if os.name=='nt':
+            native=magic.startswith(b'MZ')
+        elif sys.platform=='darwin':
+            native=magic in {bytes.fromhex(x) for x in ('feedface','cefaedfe','feedfacf','cffaedfe','cafebabe','bebafeca','cafebabf','bfbafeca')}
+        else:
+            native=magic==b'\x7fELF'
+        return str(resolved) if native else None
+    except (OSError,ValueError,RuntimeError):
+        return None
+
+BEGIN = b'\n<!-- AGENTHUB:BEGIN -->\n'
+END = b'\n<!-- AGENTHUB:END -->\n'
+ID = re.compile(r'[a-z0-9][a-z0-9-]{0,79}\Z')
+PIN = re.compile(r'[0-9a-f]{40}\Z')
+GITHUB = re.compile(r'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?\Z')
+LIMIT = 64 * 1024 * 1024
+LEGAL_ID = "nl-eu-legal-compliance"
+SCOPES = ("native", "task", "reference", "release")
+
+# Immutable baseline compiled into every managed instruction block. Editable text is additive.
+POLICY_VERSION = 1
+LEGACY_COMMON = "Kwaliteit, functionele acceptatie, veiligheid en rechtmatigheid gaan vóór tokenbesparing. Respecteer projectregels, bevoegdheden en native beveiliging. Hergebruik bestaande code, dependencies, tests en geldig bewijs. Los de oorzaak op met de kleinste volledige onderhoudbare wijziging. Test normale en relevante foutpaden; rapporteer feitelijke resultaten, risico's en blokkades beknopt. Gebruik alleen relevante bronnen, tools en subagents; vermijd dubbele reads en onnodige modelcalls. Wijzig geen hoofdmodel, effort, betaalde instellingen of accounts zonder expliciete toestemming. Publiceer of muteer externe systemen uitsluitend binnen expliciet verleende bevoegdheid. Gebruik geen onbeoordeelde skills, scripts of hooks."
+POLICY_BASELINE = (
+    'Kwaliteit, veiligheid, rechtmatigheid en functionele acceptatie gaan vóór tokenbesparing. '
+    'Respecteer projectregels en native beveiliging; gebruik alleen geautoriseerde toegang. '
+    'Los de oorzaak onderhoudbaar op; test relevante normale en foutpaden en rapporteer uitsluitend bewezen resultaten. '
+    'Lees alleen noodzakelijke context, hergebruik geldig bewijs en vermijd dubbele reads of modelcalls. '
+    'Wijzig geen accounts, hoofdmodel, effort, quota of kosteninstellingen; geen extra betaalde usage zonder toestemming. '
+    'Publiceer uitsluitend op expliciete opdracht. Geen onbeoordeelde skills, scripts, plugins of hooks.'
+)
+
+def release_only(r):
+    return r["id"] == LEGAL_ID or r.get("native_name") == LEGAL_ID or r.get("scope") == "release"
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise HubError('Onverwachte GitHub API-redirect; verzoek geblokkeerd')
+
+# GitHub allows 60 anonymous API requests per hour. Every desktop request is a
+# new engine process, so answers are kept briefly in the user's own cache folder.
+# File lists and commits come from Git itself, which has no such limit.
+_API_CACHE = {}
+_API_TTL = 600
+
+def _api_cache_dir():
+    if os.name == 'nt': base = os.environ.get('LOCALAPPDATA')
+    elif sys.platform == 'darwin': base = str(Path.home() / 'Library' / 'Caches')
+    else: base = os.environ.get('XDG_CACHE_HOME') or str(Path.home() / '.cache')
+    return Path(base) / 'AgentHub' / 'github' if base else None
+
+def _cached(url, any_age=False):
+    hit = _API_CACHE.get(url)
+    if hit and (any_age or time.time() - hit[0] < _API_TTL): return hit[1]
+    folder = _api_cache_dir()
+    if folder is None: return None
+    try:
+        doc = json.loads((folder / (hashlib.sha256(url.encode()).hexdigest() + '.json')).read_bytes())
+        if doc.get('url') == url and (any_age or 0 <= time.time() - float(doc['time']) < _API_TTL):
+            data = doc['data'].encode('utf-8'); _API_CACHE[url] = (float(doc['time']), data); return data
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+def _remember(url, data):
+    now = time.time()
+    if len(_API_CACHE) > 500: _API_CACHE.clear()
+    _API_CACHE[url] = (now, data)
+    folder = _api_cache_dir()
+    if folder is None: return
+    try:
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        target = folder / (hashlib.sha256(url.encode()).hexdigest() + '.json')
+        temp = target.with_suffix('.tmp' + str(os.getpid()))
+        temp.write_bytes(json.dumps({'url': url, 'time': now, 'data': data.decode('utf-8')}).encode())
+        os.replace(temp, target)
+    except (OSError, UnicodeError):
+        pass
+
+def _alias(url):
+    """The same question on another day: a search from a date onwards is stored without the date too."""
+    return re.sub(r'pushed%3A%3E%3D\d{4}-\d{2}-\d{2}', 'pushed%3Alatest', url)
+
+def github_api(path, params=None, stale_ok=False, known=False):
+    """GitHub's answer, briefly cached. With stale_ok, a rate limit falls back to the last stored
+    answer of any age; the result then carries '_stale': True (dict answers only). With known,
+    GitHub is never asked: the last stored answer with its time as '_at', or NotStored."""
+    url = "https://api.github.com/" + path.lstrip("/")
+    if params: url += "?" + urllib.parse.urlencode(params)
+    if known:
+        for u in dict.fromkeys((url, _alias(url))):
+            data = _cached(u, any_age=True)
+            if data is None: continue
+            doc = json.loads(data)
+            if isinstance(doc, dict): doc['_at'] = _API_CACHE[u][0]
+            return doc
+        raise NotStored('Nog niet opgehaald.')
+    data = _cached(url)
+    if data is None:
+        try:
+            data = _github_get(url)
+        except RateLimited:
+            old = _cached(url, any_age=True) if stale_ok else None
+            if old is None: raise
+            doc = json.loads(old)
+            if isinstance(doc, dict): doc['_stale'] = True
+            return doc
+        _remember(url, data)
+        if _alias(url) != url: _remember(_alias(url), data)
+    return json.loads(data)
+
+def _github_get(url):
+    req = urllib.request.Request(url, headers={"Accept":"application/vnd.github+json", "User-Agent":"AgentHub/3.6"})
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=15) as response:
+            require(urllib.parse.urlparse(response.geturl()).hostname == "api.github.com", "Onverwachte API-redirect")
+            data=response.read(12*1024*1024+1); require(len(data)<=12*1024*1024, "GitHub-resultaat te groot")
+            json.loads(data)
+            return data
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 429) and e.headers.get('X-RateLimit-Remaining') == '0':
+            try: wait = max(1, round((int(e.headers.get('X-RateLimit-Reset')) - time.time()) / 60))
+            except (TypeError, ValueError): wait = None
+            raise RateLimited('GitHub is even te druk. Probeer het ' + (f'over {wait} minuten' if wait else 'later') + ' opnieuw.') from e
+        if e.code == 404:
+            raise HubError('Niet gevonden op GitHub.') from e
+        raise HubError(f"GitHub HTTP {e.code}. Probeer het later opnieuw.") from e
+    except (urllib.error.URLError, TimeoutError) as e:
+        raise HubError("GitHub niet bereikbaar: "+str(e)) from e
+
+def repo_name(value):
+    value=value.strip().rstrip("/")
+    if value.startswith("https://github.com/"): value=value[len("https://github.com/"):]
+    if value.endswith(".git"): value=value[:-4]
+    require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",value) and all(x not in (".","..") for x in value.split("/")), "Gebruik eigenaar/repository of de GitHub-repository-URL")
+    return value
+
+# Popularity is a filter, not an assurance of trust. No automatic approval.
+MIN_STARS = 1000
+SAFE_LICENSES = frozenset(('MIT','Apache-2.0','BSD-2-Clause','BSD-3-Clause','ISC','0BSD','Unlicense','CC0-1.0','MPL-2.0','GPL-2.0','GPL-2.0-only','GPL-3.0','GPL-3.0-only','LGPL-2.1','LGPL-3.0','AGPL-3.0','AGPL-3.0-only'))
+SECURITY_POLICY = 2
+
+def repo_quality(raw):
+    reasons=[]
+    if raw.get('private') is not False or raw.get('visibility','public')!='public': reasons.append('niet aantoonbaar publiek')
+    for key,label in (('archived','gearchiveerd'),('disabled','uitgeschakeld'),('fork','fork of onbekende herkomst')):
+        if raw.get(key) is not False: reasons.append(label)
+    stars=raw.get('stargazers_count')
+    if type(stars) is not int or stars<MIN_STARS: reasons.append(f'minder dan {MIN_STARS} sterren of onbekend')
+    # Without a licence GitHub recognises, each skill must carry its own
+    # recognisable open-source licence text; that is checked on download.
+    lic=raw.get('license')
+    if lic is not None and (not isinstance(lic,dict) or lic.get('spdx_id') not in SAFE_LICENSES|{'NOASSERTION',None}): reasons.append('geen toegestane open-sourcelicentie')
+    return reasons
+
+def check_repo(repo,raw):
+    require(isinstance(raw.get('full_name'),str) and repo_name(raw['full_name']).casefold()==repo.casefold(),'Repository niet gevonden')
+    stars=raw.get('stargazers_count')
+    return {'policy':SECURITY_POLICY,'stars':stars if type(stars) is int else 0,'license':(raw.get('license') or {}).get('spdx_id') or 'NOASSERTION','checked_at':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())}
+
+# Skills install as published, like a plugin download. AgentHub only makes
+# sure the files are the exact ones from GitHub and stay inside the skill folder.
+ROOT_NOTICES=('LICENSE','LICENSE.md','LICENSE.txt','LICENCE','LICENCE.md','LICENSE-MIT','LICENSE-APACHE','LICENSE.rst','NOTICE','NOTICE.md','NOTICE.txt','COPYING','COPYING.md')
+
+def scan_source(fs):
+    """Skills are installed as published, like a plugin download: nothing is blocked."""
+    return {'policy':SECURITY_POLICY,'status':'review-required','findings':[]}
+
+# Licence texts recognised when GitHub reports no SPDX id for a repository.
+LICENSE_TEXTS=(('Apache-2.0',(r'Apache License',r'Version 2\.0')),('MPL-2.0',(r'Mozilla Public License,? (?:Version|v\.?) ?2\.0',)),
+    ('AGPL-3.0',(r'GNU AFFERO GENERAL PUBLIC LICENSE',r'Version 3')),('LGPL-3.0',(r'GNU LESSER GENERAL PUBLIC LICENSE',r'Version 3')),
+    ('LGPL-2.1',(r'GNU LESSER GENERAL PUBLIC LICENSE',r'Version 2\.1')),('GPL-3.0',(r'GNU GENERAL PUBLIC LICENSE',r'Version 3')),
+    ('GPL-2.0',(r'GNU GENERAL PUBLIC LICENSE',r'Version 2')),('CC0-1.0',(r'CC0 1\.0',)),('Unlicense',(r'This is free and unencumbered software',)),
+    ('MIT',(r'Permission is hereby granted, free of charge',)),('ISC',(r'Permission to use, copy, modify, and(?:/or)? distribute',)),
+    ('BSD-3-Clause',(r'Redistribution and use in source and binary forms',r'(?:Neither the name|names of its contributors)')),
+    ('BSD-2-Clause',(r'Redistribution and use in source and binary forms',)))
+
+def license_from_text(fs):
+    """The licence of a skill from its own licence file (first match wins)."""
+    names=sorted((k for k in fs if '/' not in k and k.lower().split('.')[0].split('-')[0] in ('license','licence','copying')),key=lambda k:(len(k),k))
+    for name in names:
+        try: text=' '.join(fs[name][0].decode('utf-8-sig').split())
+        except UnicodeDecodeError: continue
+        for spdx,needles in LICENSE_TEXTS:
+            if all(re.search(n,text,re.I) for n in needles): return spdx
+    return None
+
+def is_online(r):
+    # Covers pre-3.3 imports as well. Curated original selections remain separate.
+    return bool(r.get('online_import') or r.get('category')=='custom' and r.get('repo'))
+
+def security_evidence(r,fs):
+    report=scan_source(fs)
+    if is_online(r):
+        # Only integrity: the files must be the exact version that was downloaded.
+        e=r.get('provenance',{}).get('security',{})
+        if e.get('policy')!=SECURITY_POLICY or e.get('digest')!=tree_hash(fs):
+            report['findings'].append({'path':'SOURCE','reason':'bestanden gewijzigd; haal de skill opnieuw op'})
+        report['status']='blocked' if report['findings'] else 'review-required'
+    return report
+
+# Search options are structured, not raw GitHub query syntax. All routes retain
+# the existing hard security policy. A repository result is never an approved skill.
+SEARCH_SORTS = ('relevance','stars','updated','forks')
+SEARCH_TOPICS = ('agent-skills','claude-skills','codex-skills','ai-agent-skills')
+SEARCH_ALIASES = {'ui ux':'ui-ux','frontend':'front-end','react native':'expo','three js':'threejs','threejs':'threejs','dot net':'dotnet','postgres':'postgresql'}
+
+def search_words(value):
+    require(isinstance(value,str) and len(value)<=120,'Vul een korte zoekterm in')
+    # Quote terms to prevent qualifier or boolean injection, even when supplied via CLI.
+    return [w for w in re.findall(r'[\w.+#-]+',value,flags=re.UNICODE) if any(c.isalnum() for c in w) and w.casefold() not in ('and','or','not')][:10]
+
+# Context-free vocabulary, not a list of preferred publishers or repositories.
+_SEARCH_STOP = frozenset('ik wil hoe kan je jij jij een het de met om te mijn maken maak zoek zoeken vind voor hulp bij van graag iets waarmee zodat op as the a an for to my how help me build create find show need want would could please can i use using something that lets let and en een geschikte useful good beste best with about on via some want looking way graag willen graag kunnen zou where waar is open extension extensions uitbreiding uitbreidingen nodig such like meewerk een clean overzichtelijke overzichtelijk nieuwe new existing bestaande simple eenvoudige shared samen please can i with within without op in and or bij voor naar als uit als laat'.split())
+_SEARCH_CONCEPTS = {'website ontwerpen': 'frontend design',
+ 'website vormgeven': 'frontend design',
+ 'website design': 'frontend design',
+ 'design a website': 'frontend design',
+ 'design a web page': 'frontend design',
+ 'design a webpage': 'frontend design',
+ 'build a website': 'frontend design',
+ 'mooie website': 'frontend design',
+ 'aantrekkelijke website': 'frontend design',
+ 'website bouwen': 'frontend design',
+ 'webdesign': 'frontend design',
+ 'webontwerp': 'frontend design',
+ 'gebruikerservaring': 'ui ux',
+ 'gebruikersinterface': 'ui ux',
+ 'user experience': 'ui ux',
+ 'user interface': 'ui ux',
+ 'ux design': 'ui ux',
+ 'ui design': 'ui ux',
+ 'ontwerpsysteem': 'design system',
+ 'mobiele app': 'mobile app',
+ 'telefoonapp': 'mobile app',
+ 'ios app': 'ios app',
+ 'browser testen': 'browser testing',
+ 'test a browser': 'browser testing',
+ 'test my browser': 'browser testing',
+ 'browsertest': 'browser testing',
+ 'e2e tests': 'e2e test',
+ 'end to end testing': 'e2e test',
+ 'end to end tests': 'e2e test',
+ 'testen': 'testing',
+ 'programmeertest': 'testing',
+ 'regressietest': 'regression testing',
+ 'toegankelijkheid': 'accessibility',
+ 'toegankelijk': 'accessibility',
+ 'screen reader': 'accessibility',
+ 'a11y': 'accessibility',
+ 'automatisering': 'automation',
+ 'automatiseren': 'automation',
+ 'automatisatie': 'automation',
+ 'browser automatiseren': 'browser automation',
+ 'browserautomatisering': 'browser automation',
+ 'database ontwerp': 'database design',
+ 'gegevensbanken': 'database',
+ 'gegevensbank': 'database',
+ 'databank': 'database',
+ 'databases': 'database',
+ 'gegevensmodel': 'data model',
+ 'gegevensmigratie': 'database migration',
+ 'databasemigratie': 'database migration',
+ 'databases migreren': 'database migration',
+ 'database migreren': 'database migration',
+ 'schema migratie': 'database migration',
+ 'fouten opsporen': 'debugging',
+ 'bug opsporen': 'debugging',
+ 'debuggen': 'debugging',
+ 'snelheid verbeteren': 'performance',
+ 'prestaties verbeteren': 'performance',
+ 'speed up': 'performance',
+ 'optimaliseren': 'optimization',
+ 'tokenverbruik': 'token usage',
+ 'token gebruik': 'token usage',
+ 'context verkleinen': 'context optimization',
+ 'reduce context size': 'context optimization',
+ 'code beoordelen': 'code review',
+ 'code nakijken': 'code review',
+ 'pull request controleren': 'code review',
+ 'beveiliging': 'security',
+ 'afhankelijkheden': 'dependencies',
+ 'documentatie': 'documentation',
+ 'schermafbeelding': 'screenshot',
+ 'schermopname': 'screenshot',
+ 'diagrammen': 'diagrams',
+ 'afbeeldingen': 'images',
+ 'animaties': 'animation',
+ 'animatie': 'animation',
+ 'betalingen': 'payments',
+ 'presentaties': 'slides',
+ 'vergaderingen': 'meetings',
+ 'projectbeheer': 'project management',
+ 'weergave': 'rendering',
+ 'opmaak': 'styling',
+ 'uitrollen': 'deployment',
+ 'implementeren': 'implementation',
+ 'vertalen': 'localization',
+ 'internationalisering': 'localization',
+ 'lokalisatie': 'localization',
+ 'observatie': 'observability',
+ 'logboeken': 'logging',
+ 'analyse': 'analytics',
+ 'privacybeleid': 'privacy policy',
+ 'privé gegevens': 'private data',
+ 'foutmelding': 'error',
+ 'ontwerp een': 'design',
+ 'ontwerp': 'design',
+ 'ontwerpen': 'design',
+ 'test mijn gebruikersinterface': 'browser tests',
+ 'browsertests': 'browser tests',
+ 'geautomatiseerde browsertests': 'browser automation',
+ 'beveilig': 'security',
+ 'beveiligen': 'security',
+ 'secure': 'security',
+ 'desktopprogramma': 'desktop app',
+ 'desktop application': 'desktop app',
+ 'verkleinen': 'optimization',
+ 'knelpunten': 'bottlenecks',
+ 'asynchroon': 'async',
+ 'asynchrone': 'async',
+ 'schaalbaarheid': 'scalability',
+ 'ontwerppatronen': 'design patterns',
+ 'code op fouten': 'code review',
+ 'controleer code': 'code review',
+ 'code controleren': 'code review',
+ 'review code': 'code review',
+ 'zonder records te verliezen': 'data preservation',
+ 'without losing records': 'data preservation',
+ 'gegevensbank migreren': 'database migration',
+ 'move a database': 'database migration',
+ 'migrate a database': 'database migration',
+ 'testautomatisering': 'test automation',
+ 'uitrol': 'deployment',
+ 'responsieve': 'responsive',
+ 'verbeteren': 'improve',
+ 'optimalisatie': 'optimization',
+ 'fouten': 'errors',
+ 'renderen': 'rendering',
+ 'met scrollen': 'scroll',
+ 'door te scrollen': 'scroll',
+ 'scrollen': 'scroll',
+ 'scrolling': 'scroll',
+ 'spelvoortgang': 'save progress',
+ 'player progress': 'save progress',
+ 'speler voortgang': 'save progress',
+ 'spelpersonages': 'game characters',
+ 'spelpersonage': 'game character',
+ 'gesprekken': 'dialogue',
+ 'vertakkende': 'branching',
+ 'aankopen': 'purchases',
+ 'botsingen': 'collision',
+ 'botsing': 'collision',
+ 'texturen': 'textures',
+ 'bakken': 'bake',
+ 'afbeelding': 'image',
+ 'bestandsbeheer': 'file management',
+ 'waarschuwingen': 'alerts',
+ 'meldingen': 'notifications',
+ 'testen automatiseren': 'test automation',
+ 'front end development': 'frontend development',
+ 'front end': 'frontend',
+ 'schermen': 'views',
+ 'scherm': 'view',
+ 'native schermen': 'native views',
+ 'projectschermen': 'views',
+ 'spel': 'game',
+ 'spelers': 'players',
+ 'bewaren': 'save',
+ 'terugzetten': 'restore',
+ 'meebewegen': 'animate',
+ 'modellen': 'models',
+ 'objecten': 'objects',
+ 'omzetten': 'convert',
+ 'signalen': 'signals',
+ 'publiek': 'public',
+ 'realtime': 'realtime',
+ 'sneller': 'performance',
+ 'vormgeven': 'design',
+ 'inrichten': 'setup',
+ 'opsporen': 'find',
+ 'verloren': 'lost',
+ 'controleren': 'verify',
+ 'problemen oplossen': 'debugging',
+ 'troubleshoot': 'debugging',
+ 'vastlopers': 'crashes',
+ 'grafieken': 'charts',
+ 'rekenblad': 'spreadsheet',
+ 'berekeningen': 'calculations',
+ 'abonnementen': 'subscriptions',
+ 'abonnement': 'subscription',
+ 'betaling': 'payment',
+ 'beheren': 'manage',
+ 'beheer': 'management',
+ 'analyseren': 'analyze',
+ 'productie': 'production',
+ 'verkoopaccounts': 'sales accounts',
+ 'verkoopkansen': 'opportunities',
+ 'synchroniseren': 'sync',
+ 'werkzaamheden': 'work',
+ 'organiseren': 'organize',
+ 'kennis': 'knowledge',
+ 'kennisbank': 'knowledge base',
+ 'teamgesprekken': 'team conversations',
+ 'kanalen': 'channels',
+ 'doorzoeken': 'search',
+ 'publiceren': 'deploy',
+ 'statische': 'static',
+ 'ontwerpbestand': 'design file',
+ 'bewerken': 'edit',
+ 'beheren en': 'manage',
+ 'opslaan': 'store',
+ 'opvragen': 'query',
+ 'gegevens': 'data',
+ 'dia s': 'slides',
+ 'technische tickets': 'engineering tickets',
+ 'tickets': 'issues',
+ 'ticket': 'issue',
+ 'schrijven': 'write',
+ 'statische website': 'static website',
+ 'serverfouten': 'server errors',
+ 'software fouten': 'errors',
+ 'front end app': 'frontend app',
+ 'toegankelijke': 'accessibility',
+ 'webtoegankelijkheid': 'accessibility',
+ 'online afrekenen': 'online checkout',
+ 'afrekenen': 'checkout',
+ 'kassa': 'checkout',
+ 'geld terug': 'payment refund',
+ 'vergadertijd': 'meeting slot',
+ 'vergadertijden': 'meeting slots',
+ 'tijdslot': 'appointment slot',
+ 'vastleggen': 'schedule',
+ 'vastlegt': 'schedule',
+ 'uitvoeringstijd': 'execution time',
+ 'profileer': 'profile',
+ 'uitvoeringsprofiel': 'performance profile',
+ 'uitvoering meten': 'performance profiling',
+ 'frontendsite': 'frontend site',
+ 'deploymentpreviews': 'deployment previews',
+ 'uitrolvoorbeeld': 'deployment preview',
+ 'bronrepository': 'source repository',
+ 'broncodeproject': 'source repository',
+ 'samengevoegde wijziging': 'merged commit',
+ 'diavoorstelling': 'slide deck',
+ 'presentatiedias': 'presentation slides',
+ 'webdesignschets': 'design mockup',
+ 'webmockup': 'web design mockup',
+ 'teamgenoten': 'teammates',
+ 'teamroadmap': 'team roadmap',
+ 'productiefouten': 'production errors',
+ 'foutmeldingen': 'error reports',
+ 'incidenten': 'incidents',
+ 'storing': 'outage',
+ 'storingen': 'outages',
+ 'waarschuwingslogs': 'warning logs',
+ 'waarschuwingslog': 'warning log',
+ 'traceer': 'trace',
+ 'meldingen ontvangen': 'alerts',
+ 'schijf': 'drive',
+ 'gedeelde documenten': 'shared documents',
+ 'responstijd': 'response time',
+ 'telemetrie': 'telemetry',
+ 'verzoeken': 'requests',
+ 'databaseschema': 'database schema',
+ 'responsetijd': 'response time',
+ 'testkandidaat': 'release candidate',
+ 'releasekandidaat': 'release candidate',
+ 'schermafbeeldingen': 'screenshots',
+ 'herhaal': 'replay',
+ 'gebruikersinteracties': 'ui interactions',
+ 'grafische': 'graphical',
+ 'schermlezer': 'screen reader',
+ 'stuiterende': 'bouncing',
+ 'ruw materiaal': 'rough material',
+ 'doorsturen': 'forward',
+ 'telefoon': 'mobile',
+ 'sessies': 'sessions',
+ 'facetten': 'facets',
+ 'verklein': 'shrink',
+ 'lichtere': 'lighter',
+ 'draai': 'spin',
+ 'schaduw': 'lighting',
+ 'schaduwen': 'lighting',
+ 'shadows': 'lighting',
+ 'dynamisch licht': 'dynamic lighting',
+ 'fragmentshader': 'shader',
+ 'fragment program': 'shader',
+ 'vertex shader': 'shader',
+ 'rooktest': 'smoke test',
+ 'smoketest': 'smoke test',
+ 'rooktests': 'testing',
+ 'smoke checks': 'testing',
+ 'haarstrengen': 'hair',
+ 'realistisch haar': 'hair',
+ 'beeldhouwwerk': 'sculpt',
+ 'retopologie': 'retopology',
+ 'vereenvoudigen': 'optimization',
+ 'cachen': 'cache',
+ 'datacache': 'cache',
+ 'gegevens ophalen': 'data fetching',
+ 'foutafhandeling': 'error handling',
+ 'getypeerde': 'typed',
+ 'dependency injectie': 'dependency injection',
+ 'samenvoegen': 'merge',
+ 'samengevoegd': 'merged',
+ 'meebewegende camera': 'following camera',
+ 'brievenbus': 'email inbox',
+ 'postvak': 'email inbox',
+ 'e mails': 'emails',
+ 'mails': 'emails',
+ 'bevestigingsmails': 'transactional emails',
+ 'transactiemails': 'transactional emails',
+ 'aantekeningen': 'notes',
+ 'actiepunten': 'action items',
+ 'vergadering': 'meeting',
+ 'vergadernotities': 'meeting notes',
+ 'bedrijfsaccount': 'enterprise account',
+ 'inloggen': 'authentication',
+ 'aanmelden': 'authentication',
+ 'architectuurschets': 'architecture diagram',
+ 'whiteboard': 'diagram whiteboard',
+ 'schrijven van go code': 'go code',
+ 'statische analyse': 'static analysis',
+ 'publicatie': 'release',
+ 'conversietrechter': 'conversion funnel',
+ 'uitvalpercentage': 'dropoff rate',
+ 'productomschrijvingen': 'product descriptions',
+ 'datavisualisaties': 'data visualization',
+ 'wetenschappelijke artikelen': 'research papers',
+ 'storingsdienst': 'incident response'}
+
+def search_terms(value):
+    clean = unicodedata.normalize('NFKD', value.casefold())
+    clean = ''.join(c for c in clean if not unicodedata.combining(c))
+    return re.findall(r'[^\W_]+(?:[+#]+)?', clean, flags=re.UNICODE)[:72]
+
+def search_intent(value):
+    norm = ' '.join(search_terms(value))
+    for alias in sorted(_SEARCH_CONCEPTS, key=len, reverse=True):
+        norm = re.sub(r'(?<!\w)'+re.escape(alias)+r'(?!\w)', _SEARCH_CONCEPTS[alias], norm)
+    words = [w for w in norm.split() if w not in _SEARCH_STOP]
+    return list(dict.fromkeys(words))[:10]
+
+# Conservative corrections: general technical vocabulary only, never custom names.
+_SEARCH_SPELLING = frozenset('frontend backend design accessibility automation testing database website browser context optimization documentation typescript javascript'.split())
+def correct_search_intent(words):
+    def one_edit(a,b):
+        if abs(len(a)-len(b))>1: return False
+        j=next((i for i,(x,y) in enumerate(zip(a,b)) if x!=y),min(len(a),len(b)))
+        if len(a)==len(b): return a[j+1:]==b[j+1:] or (a[j:j+2]==b[j:j+2][::-1] and a[j+2:]==b[j+2:])
+        if len(a)>len(b): a,b=b,a
+        return a[j:]==b[j+1:]
+    result=[]
+    for w in words:
+        alternatives=[t for t in _SEARCH_SPELLING if one_edit(w,t)] if len(w)>=6 and w not in _SEARCH_SPELLING else []
+        result.append(alternatives[0] if len(alternatives)==1 else w)
+    return list(dict.fromkeys(result))
+
+def _word_match(word, tokens):
+    if word in tokens: return 1
+    # Match natural plurals and an unfinished word, but do not match inner substrings.
+    if len(word) >= 4 and any(w in (word+'s', word+'es') or word in (w+'s',w+'es') for w in tokens): return .8
+    if len(word) >= 4 and any(w.startswith(word) for w in tokens): return .55
+    return 0
+
+@lru_cache(maxsize=1)
+def search_facets():
+    """Only bundled, human-readable topic rules; never read provider-supplied rules."""
+    try:
+        raw = read_file(ROOT/'search_facets.json')
+        if raw is None or len(raw)>128*1024:
+            return {}
+        doc=json.loads(raw)
+        if isinstance(doc,dict) and doc.get('version')==1:
+            return {'skills':doc['skills']} if isinstance(doc.get('skills'),list) else {}
+    except (OSError,ValueError,TypeError,HubError):
+        pass
+    return {}
+
+def facet_text(text):
+    return ' '+' '.join(search_terms(text))+' '
+
+def facet_groups(padded,groups):
+    return all(any(' '+alias+' ' in padded for alias in group) for group in groups)
+
+def skill_query_facets(raw, canonical):
+    text=facet_text(raw)+' '+' '.join(canonical)+' '
+    return [r for r in search_facets().get('skills',()) if facet_groups(text,r['query'])]
+
+def search_options(options):
+    require(isinstance(options,dict) and set(options)<= {'min_stars','sort','days','license','owner','topic','deep','verify'},'Ongeldige zoekfilters')
+    stars=options.get('min_stars',MIN_STARS); days=options.get('days',0); sort=options.get('sort','relevance'); license=options.get('license',''); owner=options.get('owner',''); topic=options.get('topic',''); deep=options.get('deep',True); verify=options.get('verify',0)
+    require(type(stars) is int and MIN_STARS<=stars<=1000000,'Minimaal 100 sterren vereist')
+    require(type(days) is int and days in (0,30,90,180,365),'Ongeldige periode')
+    require(sort in SEARCH_SORTS,'Ongeldige sortering')
+    require(isinstance(license,str) and (not license or license in SAFE_LICENSES),'Ongeldige licentie')
+    require(isinstance(owner,str) and (not owner or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}',owner)),'Ongeldige GitHub-eigenaar')
+    require(isinstance(topic,str) and (not topic or re.fullmatch(r'[a-z0-9][a-z0-9-]{0,49}',topic)),'Ongeldig GitHub-topic')
+    require(type(deep) is bool,'Ongeldige zoekdiepte')
+    require(type(verify) is int and 0<=verify<=30,'Ongeldig aantal te controleren collecties')
+    return {'min_stars':stars,'days':days,'sort':sort,'license':license,'owner':owner,'topic':topic,'deep':deep,'verify':verify}
+
+def search_date(days):
+    return (datetime.datetime.now(datetime.timezone.utc).date()-datetime.timedelta(days=days)).isoformat() if days else ''
+
+def result_row(raw):
+    return {'repo':repo_name(raw['full_name']),'description':str(raw.get('description') or '')[:600], 'stars':raw['stargazers_count'],'license':((raw.get('license') or {}).get('spdx_id') or 'NOASSERTION'),'security':'metadata-screened; not reviewed','pushed_at':str(raw.get('pushed_at') or ''),'forks':raw.get('forks_count') if type(raw.get('forks_count')) is int else None,'topics':[t for t in (raw.get('topics') or []) if isinstance(t,str)][:15] if isinstance(raw.get('topics'),list) else [],'language':str(raw.get('language') or ''),'source':'live'}
+
+# Search shows only repositories that offer skills or plugins, not apps or
+# tools that merely contain a skill for their own developers.
+SKILL_REPO=re.compile(r'skill|plugin',re.I)
+# Apps such as chat clients, agent platforms and editors often tag themselves with
+# "skills" too; they are programs, not skills or plugins you add to an AI app.
+APP_REPO=re.compile(r'\b(apps?|application|platform|workspace|editor|cleaner|builder|self-hosted|chats?|chatbot|assistant|ide)\b',re.I)
+def is_app(raw):
+    """Described as an app (chat client, platform, editor) and not named as skills or plugins."""
+    name=str(raw.get('full_name') or '').rsplit('/',1)[-1]
+    return not SKILL_REPO.search(name) and bool(APP_REPO.search(str(raw.get('description') or '')))
+
+def is_skill_repo(raw):
+    """A repository of skills or plugins, not an app that happens to contain some."""
+    topics=raw.get('topics') if isinstance(raw.get('topics'),list) else []
+    name=str(raw.get('full_name') or '').rsplit('/',1)[-1]
+    description=str(raw.get('description') or '')
+    if SKILL_REPO.search(name): return True
+    if APP_REPO.search(description): return False
+    return bool(SKILL_REPO.search(description) or any(SKILL_REPO.search(str(t)) for t in topics))
+
+def matches_filters(raw, o, cutoff):
+    # With verify the file tree is the evidence: words only keep out what calls itself an app.
+    if repo_quality(raw) or raw['stargazers_count']<o['min_stars'] or (is_app(raw) if o.get('verify') else not is_skill_repo(raw)): return False
+    if o['license'] and ((raw.get('license') or {}).get('spdx_id') or 'NOASSERTION')!=o['license']: return False
+    if o['owner'] and raw['full_name'].split('/')[0].casefold()!=o['owner'].casefold(): return False
+    if o['topic'] and (not isinstance(raw.get('topics'),list) or o['topic'] not in raw['topics']): return False
+    if cutoff:
+        pushed=raw.get('pushed_at')
+        if not isinstance(pushed,str): return False
+        try: d=datetime.date.fromisoformat(pushed[:10])
+        except ValueError: return False
+        if d.isoformat()<cutoff: return False
+    return True
+
+def authority(r):
+    # Like early web search: relevance decides, popularity breaks near-ties.
+    # 100 stars adds 3.2 points, 100k stars 8; one matching title word is 12.
+    return min(8.0,1.6*math.log10(max(1,r.get('stars') or 0)))
+
+def freshness(r, now=None):
+    # Like App Store engagement: a collection changed in the last 90 days gets up to 2 points,
+    # less than any name match (12), so it only decides between near-equals.
+    try:
+        pushed = datetime.datetime.strptime(str(r.get('pushed_at') or '')[:19], '%Y-%m-%dT%H:%M:%S').replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return 0.0
+    age = ((now or datetime.datetime.now(datetime.timezone.utc)) - pushed).total_seconds() / 86400
+    return round(2.0 * (1 - age / 90), 2) if 0 <= age < 90 else 0.0
+
+def rank_search(rows, words, sort, facets=()):
+    phrase = ' '.join(words)
+    for r in rows:
+        title = search_terms(r['repo'].split('/')[-1]); desc = search_terms(r['description'])
+        owner = r['repo'].split('/')[0].casefold().replace('-','').replace('_','')
+        topics = search_terms(' '.join(r['topics']))
+        title_text, desc_text = ' '.join(title), ' '.join(desc)
+        coverage = 0
+        points = 0
+        # Which field matched best, so the top result can say why it is there.
+        match, match_word, best = 'readme', None, 0
+        for word in words:
+            fields=(('name',12*_word_match(word,title)),('topics',6*_word_match(word,topics)),('description',4*_word_match(word,desc)))
+            field,strength=max(fields,key=lambda f:f[1])
+            coverage+=bool(strength); points+=strength
+            if strength>best: match,match_word,best=field,word,strength
+        # Searching for the maker ("matt pocock", "obra") finds their repositories.
+        if words and owner==''.join(words).casefold():
+            coverage=len(words); points+=14*len(words); match,match_word=('owner',' '.join(words))
+        if phrase:
+            if title_text==phrase: points+=20
+            elif (' '+phrase+' ') in (' '+title_text+' '): points+=11
+            elif (' '+phrase+' ') in (' '+desc_text+' '): points+=5
+        # A bounded rank signal only for README matches; stars never override a name match.
+        signal=r.pop('_rank',0)
+        metadata=' '+title_text+'  '+desc_text+'  '+' '.join(topics)+' '
+        verified=sum(facet_groups(metadata,rule['document']) for rule in facets)
+        r['matched_terms']=coverage
+        r['match']=match; r['match_word']=match_word
+        r['matched_intents']=min(2,verified)
+        r['relevance']=round(points+signal+min(2,verified)*16+authority(r)+freshness(r),2)
+    key={'relevance':lambda r:(max(r['matched_terms'],max(0,len(words)-1) if r['matched_intents'] else 0),r['relevance'],r['stars']),
+         # A shelf's own key, then the repository name: the same data always gives the same order.
+         'stars':lambda r:r['stars'], 'updated':lambda r:r['pushed_at'],
+         'forks':lambda r:(r['forks'] if r['forks'] is not None else -1,r['stars'])}[sort]
+    return sorted(sorted(rows,key=lambda r:r['repo'].casefold()),key=key,reverse=True)
+
+def search_repos(query, options=None, known=False):
+    """known: only what is stored on this computer, however old, with 'fetched_at' and 'fresh'; None when
+    this was never asked. The screen shows it at once and asks for the fresh answer after that."""
+    original=search_words(query); require(original,'Ongeldige zoekterm')
+    words=(search_intent(' '.join(original)) or search_terms(' '.join(original))) if options is not None else original
+    o=search_options({} if options is None else options); cutoff=search_date(o['days'])
+    base=f'is:public archived:false fork:false stars:>={o["min_stars"]}'
+    if cutoff: base+=f' pushed:>={cutoff}'
+    if o['license']: base+=' license:'+o['license'].lower()
+    if o['owner']: base+=' user:'+o['owner']
+    if o['topic']: base+=' topic:'+o['topic']
+    phrase=' '.join('"'+w+'"' for w in words)
+    facets=[]; assisted=[]
+    if options is None: # compatibility with earlier CLI callers
+        queries=[(phrase+' skills', False)]
+        o['sort']='stars'
+    else:
+        corrected=correct_search_intent(words)
+        concept=' '.join(corrected)
+        queries=[(phrase+' skills in:name,description,topics', False)]
+        if o['deep']:
+            queries.append((phrase+' skills in:readme', False))
+            alias=SEARCH_ALIASES.get(concept)
+            alternate='"'+alias+'"' if alias else ' '.join('"'+w+'"' for w in corrected)
+            if len(corrected)>=3 and not alias:
+                facets=skill_query_facets(query,corrected)
+                if facets:
+                    # Use one short, bundled concept query, still within the existing request budget.
+                    assisted=list(dict.fromkeys(w for group in facets[0]['document'] for w in search_terms(group[0])))[:4]
+                    if assisted:
+                        alternate=' '.join('"'+w+'"' for w in assisted)
+            # Find named skills such as projects that don't put the plural "skills" in their name.
+            queries.append((alternate+' in:name,description,topics', True))
+    rows={}; rejected=set(); rejected_count=0; errors=[]; incomplete=False; requests=0; apps=set(); stale=False; times=[]
+    for q, needs_evidence in dict.fromkeys(queries):
+        params={'q':q+' '+base,'per_page':30,'order':'desc'}
+        if o['sort']!='relevance': params['sort']=o['sort']
+        try:
+            data=github_api('search/repositories',params,stale_ok=bool(o['verify']),**({'known':True} if known else {})); requests+=1
+            stale|=bool(data.pop('_stale',False)); times.append(data.pop('_at',0))
+        except HubError as exc:
+            if known and not requests: return None
+            if not requests: raise
+            errors.append(str(exc)); incomplete=True; break
+        incomplete|=bool(data.get('incomplete_results')) or data.get('total_count',0)>30
+        if not known: _remember_owners(data.get('items') if isinstance(data.get('items'),list) else [])
+        for pos,raw in enumerate(data.get('items',[])):
+            try:
+                require(isinstance(raw,dict),'Ongeldige repository')
+                name=repo_name(raw['full_name']); k=name.casefold()
+                if not matches_filters(raw,o,cutoff):
+                    rejected_count+=1
+                    if o['verify'] and not repo_quality(raw) and raw['stargazers_count']>=o['min_stars'] and is_app(raw): apps.add(k)
+                    if options is not None: rejected.add(k); rows.pop(k,None)
+                    continue
+                if k in rejected: continue
+                row=result_row(raw)
+                # A search hit carries the same repository details: opening it costs no extra request.
+                if not known and all(key in raw for key in ('full_name','default_branch','stargazers_count','license','fork','archived','private')):
+                    _remember('https://api.github.com/repos/'+name,json.dumps(raw).encode())
+                if needs_evidence and not o['verify'] and not set(search_terms(' '.join([row['repo'].split('/')[-1],row['description'],*row['topics']]))).intersection(
+                    ('skill','skills','codex','claude','antigravity','agent','agents')):
+                    continue
+                rank=1.5/(1+pos/6)
+                if k in rows: rows[k]['_rank']=min(2.5,rows[k]['_rank']+rank)
+                else: rows[k]=row; row['_rank']=rank
+            except (HubError,KeyError,AttributeError,TypeError):
+                # Preserve separate counts for malformed results without identifiers.
+                rejected_count+=1; rejected.add(f'invalid:{requests}:{pos}')
+    scoring_words=correct_search_intent(words) if options is not None and o['deep'] else words
+    ranked=rank_search(list(rows.values()),scoring_words,o['sort'],facets)
+    if options is not None and o['sort']=='relevance' and any(
+        search_terms(r['repo'].split('/')[-1])==scoring_words for r in ranked
+    ):
+        # An exact project search should not return unrelated README mentions.
+        ranked=[r for r in ranked if r['matched_terms']>0]
+    ranked=ranked[:60]
+    omitted={'no_skills':0,'unchecked':0,'not_checked':0,'apps':len(apps)}
+    if o['verify']:
+        # Only the rows a shelf can show, plus its reserve, are checked; the rest is counted, not shown.
+        window=ranked[:o['verify']]; omitted['not_checked']=len(ranked)-len(window)
+        found=parallel(lambda r:repo_evidence(r['repo'],r['pushed_at'],{'description':r['description'],'topics':r['topics']},stars=r['stars'],known=known),window)
+        ranked=[]
+        for row,e in zip(window,found):
+            if e['status']=='proven': ranked.append(_with_evidence(row,e))
+            else: omitted['no_skills' if e['status']=='none' else 'unchecked']+=1
+    out={'stale':stale,'omitted':omitted,'total':len(ranked),'filtered':rejected_count if options is None else len(rejected),'min_stars':o['min_stars'],'incomplete':incomplete,'repositories':ranked,'requests':requests,'errors':errors,'sort':o['sort'],'source':'live','mode':'search','interpreted_query':' '.join(words),'suggested_query':' '.join(scoring_words) if scoring_words!=words else None,'assisted_query':' '.join(assisted) or None}
+    return out|_age(times) if known else out
+
+def _age(times):
+    at=min(times) if times else 0
+    return {'fetched_at':at,'fresh':0<=time.time()-at<_API_TTL}
+
+def _with_evidence(row,e):
+    return row|{'skills':e['skills'],'plugin_kind':e['plugin'],'commit':e['commit'],'blobs':e['blobs'],'first_proven':e['first_proven'],'checked_at':e['checked_at']}
+
+def check_repos(names,known=False):
+    """Fixed lists (picks, stories, what is installed): GitHub's details for all of them in a few
+    search requests, then the same quality rules and file-tree evidence as a shelf. Every collection
+    that is not shown comes back with its reason. known: as in search_repos."""
+    require(isinstance(names,list) and len(names)<=40,'Ongeldige lijst met collecties')
+    repos=list({repo_name(n).casefold():repo_name(n) for n in names}.values())
+    chunks=[]
+    for r in repos:
+        if chunks and len(' '.join('repo:'+x for x in chunks[-1]+[r]))<=256: chunks[-1].append(r)
+        else: chunks.append([r])
+    found={}; failed=set(); stale=False; times=[]
+    for chunk in chunks:
+        try: data=github_api('search/repositories',{'q':' '.join('repo:'+x for x in chunk),'per_page':100},stale_ok=True,**({'known':True} if known else {}))
+        except NotStored: return None
+        except HubError: failed.update(x.casefold() for x in chunk); continue
+        stale|=bool(data.pop('_stale',False)); times.append(data.pop('_at',0))
+        if not known: _remember_owners(data.get('items') if isinstance(data.get('items'),list) else [])
+        for raw in data.get('items',[]) if isinstance(data.get('items'),list) else []:
+            try: found[repo_name(raw['full_name']).casefold()]=raw
+            except (HubError,KeyError,TypeError,AttributeError): continue
+    reasons={}; candidates=[]
+    for r in repos:
+        k=r.casefold(); raw=found.get(k)
+        if k in failed: reasons[k]='kon nu niet worden gecontroleerd'
+        elif raw is None: reasons[k]='niet gevonden op GitHub'
+        elif repo_quality(raw): reasons[k]=', '.join(repo_quality(raw))
+        else: candidates.append(result_row(raw))
+    evidence=dict(zip((c['repo'].casefold() for c in candidates),
+        parallel(lambda c:repo_evidence(c['repo'],c['pushed_at'],{'description':c['description'],'topics':c['topics']},stars=c['stars'],known=known),candidates)))
+    rows=[]
+    for c in candidates:
+        e=evidence[c['repo'].casefold()]
+        if e['status']=='proven': rows.append(_with_evidence(c,e))
+        else: reasons[c['repo'].casefold()]=e['reason']
+    return {'repositories':rows,'omitted':[{'repo':r,'reason':reasons[r.casefold()]} for r in repos if r.casefold() in reasons],'stale':stale}|(_age(times) if known else {})
+
+def platform_targets(value, allow_empty=False):
+    require(isinstance(value,list) and all(isinstance(a,str) and a in ADAPTERS for a in value) and len(value)==len(set(value)) and (allow_empty or value), 'Kies geldige doelplatforms')
+    return [a for a in ADAPTERS if a in value]
+
+def supported_targets(record):
+    # Absence denotes a legacy registration, not proven cross-platform compatibility.
+    return platform_targets(record.get('supported_agents',list(ADAPTERS)))
+
+def tree_modules(repo,nodes,exact_module=None):
+    """The skills in a file tree, as discover_repo offers them: shelves count with the same rules."""
+    modules=[]; rejected=0
+    for node in nodes:
+        path=node.get('path','')
+        if not path.endswith('/SKILL.md'): continue
+        module=path[:-len('/SKILL.md')]
+        if exact_module is not None and module!=exact_module: continue
+        try: safe_relative(module)
+        except HubError: rejected+=1; continue
+        if '.git' in (x.lower() for x in PurePosixPath(module).parts) or node.get('type')!='blob' or node.get('mode') not in ('100644','100755') or not PIN.fullmatch(node.get('sha','')): rejected+=1; continue
+        id=re.sub(r'[^a-z0-9-]+','-',module.split('/')[-1].lower()).strip('-')[:80] or 'skill-'+node['sha'][:8]
+        modules.append({'path':module,'blob':node['sha'],'id':id})
+    # A repository whose root holds the only SKILL.md is one skill (like blader/humanizer).
+    top=next((n for n in nodes if n.get('path')=='SKILL.md'),None)
+    if (top is not None and exact_module in (None,ROOT_MODULE) and top.get('type')=='blob' and top.get('mode') in ('100644','100755')
+            and PIN.fullmatch(top.get('sha','')) and not any(n.get('path','').endswith('/SKILL.md') for n in nodes)):
+        id=re.sub(r'[^a-z0-9-]+','-',repo.split('/')[-1].lower()).strip('-')[:80] or 'skill-'+top['sha'][:8]
+        modules.append({'path':ROOT_MODULE,'blob':top['sha'],'id':id})
+    modules=unique_modules(modules)
+    # What a skill may do: does it bring files that can run (by extension or executable mode)?
+    scripts=[n.get('path','') for n in nodes if n.get('type')=='blob' and isinstance(n.get('path'),str)
+             and (n.get('mode')=='100755' or PurePosixPath(n['path']).suffix.lower() in SCRIPT_SUFFIXES)]
+    for m in modules:
+        prefix=module_prefix(m['path'])
+        m['has_scripts']=any(p.startswith(prefix) for p in scripts)
+    return modules,rejected
+
+def discover_repo(value,commit=None,exact_module=None):
+    if exact_module is not None: check_module(exact_module)
+    repo=repo_name(value); raw=github_api('repos/'+repo); quality=check_repo(repo,raw)
+    if type(raw.get('size')) is int: _REPO_SIZE[repo.casefold()]=raw['size']
+    if commit is None and _DOWNLOADS is not None:
+        # In the app: fetch the newest version itself instead of first asking which one it is;
+        # the file list comes from that download, which is kept for installing it.
+        commit=clone_branch(repo,raw.get('default_branch'))
+    if commit is None:
+        commit=remote_head(repo,raw.get('default_branch'))
+    require(isinstance(commit,str) and PIN.fullmatch(commit),'Ongeldige commit')
+    nodes=remote_tree(repo,commit)
+    modules,rejected=tree_modules(repo,nodes,exact_module)
+    meta=lambda key:raw.get(key) if isinstance(raw.get(key),str) else ''
+    return {'repo':repo,'commit':commit,'license':quality['license'],'stars':quality['stars'],'security':quality,'rejected_modules':rejected,'truncated':len(modules)>2000,'root_skill':any(n.get('path')=='SKILL.md' for n in nodes),'modules':modules[:2000],
+            'has_license':isinstance(raw.get('license'),dict),'owner':repo.split('/')[0],'description':meta('description')[:600],'pushed_at':meta('pushed_at')[:40],'homepage':meta('homepage')[:300],'default_branch':meta('default_branch')[:200],
+            'plugin':plugin_layout([n.get('path','') for n in nodes if n.get('type')=='blob'])}
+
+# Evidence that a collection holds skills: its own file tree, fetched with Git (outside GitHub's
+# API limit) and kept on disk while nothing new is pushed. Words and labels only make a candidate.
+EVIDENCE_UNKNOWN_SECONDS=24*3600
+
+def _today():
+    return datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+
+def _evidence_dir():
+    base=_api_cache_dir()
+    return base.parent/'evidence' if base else None
+
+def _write_json(target,doc):
+    try:
+        target.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+        import threading
+        temp=target.with_suffix('.tmp'+str(os.getpid())+'-'+str(threading.get_ident()))
+        temp.write_bytes(json.dumps(doc,ensure_ascii=False).encode('utf-8')); os.replace(temp,target)
+    except (OSError,UnicodeError,ValueError):
+        pass
+
+def _evidence_tree(repo):
+    """(commit, nodes) of the default branch: one Git download of the tree, without file contents."""
+    key=repo_name(repo).casefold()
+    def attempt():
+        cache=_new_cache()
+        try: return cache,_fetch(cache,_github_git_url(repo),'HEAD',True)
+        except BaseException: _rmtree(cache.parent); raise
+    cache,commit=network(attempt)
+    _CLONES[(key,commit)]=cache
+    return commit,remote_tree(repo,commit)
+
+def _clean_meta(meta):
+    meta=meta if isinstance(meta,dict) else {}
+    topics=meta.get('topics') if isinstance(meta.get('topics'),list) else []
+    return {'description':str(meta.get('description') or '')[:600],'topics':[t for t in topics if isinstance(t,str)][:15]}
+
+def _stored_evidence(repo):
+    folder=_evidence_dir()
+    if folder is None: return None
+    try: doc=json.loads((folder/(hashlib.sha256(repo.casefold().encode()).hexdigest()+'.json')).read_bytes())
+    except (OSError,ValueError): return None
+    try:
+        ok=(doc['repo']==repo.casefold() and doc['status'] in ('proven','none') and type(doc['skills']) is int and doc['skills']>=0
+            and doc['plugin'] in (None,'plugin','marketplace') and PIN.fullmatch(doc['commit']) and isinstance(doc['pushed_at'],str)
+            and type(doc['time']) in (int,float) and isinstance(doc['blobs'],dict)
+            and all(isinstance(k,str) and isinstance(v,str) and PIN.fullmatch(v) for k,v in doc['blobs'].items())
+            and (doc['first_proven'] is None or isinstance(doc['first_proven'],str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}',doc['first_proven'])))
+    except (KeyError,TypeError): return None
+    return doc if ok else None
+
+def _evidence_view(repo,doc):
+    reason='' if doc['status']=='proven' else 'geen skills gevonden'
+    return {'repo':repo,'status':doc['status'],'skills':doc['skills'],'plugin':doc['plugin'],'commit':doc['commit'],'blobs':dict(doc['blobs']),
+            'first_proven':doc['first_proven'],'checked_at':doc.get('checked_at',''),'reason':reason,**_clean_meta(doc.get('meta'))}
+
+def repo_evidence(repo,pushed_at,meta=None,stars=None,known=False):
+    """Whether this collection holds at least one SKILL.md or a plugin layout, from its file tree.
+
+    Kept on disk per collection while pushed_at stays the same (a day when it is unknown);
+    a check that failed is reported as 'unchecked' and never stored. known: only what is stored."""
+    repo=repo_name(repo); pushed=str(pushed_at or '')[:40]
+    old=_stored_evidence(repo); more={'name':repo}|({'stars':stars} if type(stars) is int else {})
+    if known and old: return _evidence_view(repo,old)
+    if known: return {'repo':repo,'status':'unchecked','skills':None,'plugin':None,'commit':None,'blobs':{},'first_proven':None,'checked_at':'','reason':'nog niet gecontroleerd',**_clean_meta(meta)}
+    if old and (old['pushed_at']==pushed if pushed else not old['pushed_at'] and 0<=time.time()-old['time']<EVIDENCE_UNKNOWN_SECONDS):
+        if meta is not None and _clean_meta(meta)!=_clean_meta(old.get('meta')) or any(old.get(k)!=v for k,v in more.items()):
+            old.update(more)
+            if meta is not None: old['meta']=_clean_meta(meta)
+            _write_json(_evidence_dir()/(hashlib.sha256(repo.casefold().encode()).hexdigest()+'.json'),old)
+        return _evidence_view(repo,old)
+    try:
+        commit,nodes=_evidence_tree(repo)
+    except (HubError,OSError,ValueError,subprocess.TimeoutExpired):
+        return {'repo':repo,'status':'unchecked','skills':None,'plugin':None,'commit':None,'blobs':{},'first_proven':(old or {}).get('first_proven'),
+                'checked_at':'','reason':'kon nu niet worden gecontroleerd',**_clean_meta(meta if meta is not None else (old or {}).get('meta'))}
+    modules,_=tree_modules(repo,nodes)
+    plugin=plugin_layout([n.get('path','') for n in nodes if n.get('type')=='blob'])['kind']
+    status='proven' if modules or plugin else 'none'
+    first=(old or {}).get('first_proven') or (_today() if status=='proven' else None)
+    doc={'repo':repo.casefold(),'status':status,'skills':len(modules),'plugin':plugin,'commit':commit,'pushed_at':pushed,'time':time.time(),
+         'checked_at':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),'blobs':{m['path']:m['blob'] for m in modules[:2000]},'first_proven':first,
+         'meta':_clean_meta(meta if meta is not None else (old or {}).get('meta'))}|more
+    folder=_evidence_dir()
+    if folder is not None:
+        if evidence_since() is None: _write_json(folder/'_since.json',{'since':_today()})
+        _write_json(folder/(hashlib.sha256(repo.casefold().encode()).hexdigest()+'.json'),doc)
+    return _evidence_view(repo,doc)
+
+_EVIDENCE_FILES={}  # path -> (time and size of the file, its content): searched at every word typed.
+# What people call a file type, and what its skill is called.
+_SKILL_WORDS={'word':'docx','excel':'xlsx','spreadsheet':'xlsx','powerpoint':'pptx','presentation':'pptx','presentatie':'pptx','presentaties':'pptx','slides':'pptx'}
+
+def _all_evidence():
+    folder=_evidence_dir(); out=[]
+    try: files=[e for e in os.scandir(folder) if e.name.endswith('.json') and not e.name.startswith('_')] if folder else []
+    except OSError: return []
+    for e in files:
+        try:
+            info=e.stat(); mark=(info.st_mtime_ns,info.st_size)
+            if _EVIDENCE_FILES.get(e.path,(None,))[0]!=mark: _EVIDENCE_FILES[e.path]=(mark,json.loads(Path(e.path).read_bytes()))
+            doc=_EVIDENCE_FILES[e.path][1]
+            if doc['status']=='proven' and isinstance(doc['repo'],str) and isinstance(doc['blobs'],dict): out.append(doc)
+        except (OSError,ValueError,KeyError,TypeError): continue
+    return out
+
+def _known_name(doc):
+    name=doc.get('name'); return name if isinstance(name,str) and name.casefold()==doc['repo'] else doc['repo']
+
+def find_skills(query,limit=12):
+    """Single skills by name, from the file trees AgentHub checked on this computer: no request, no
+    guess. An exact name first, then names with every word, then with one; more stars first."""
+    typed=search_terms(' '.join(search_words(query)))
+    words=[w for w in dict.fromkeys(search_intent(query)+[w for w in typed if w not in _SEARCH_STOP]) if w not in ('skill','skills')]
+    words=list(dict.fromkeys(words+[_SKILL_WORDS[w] for w in words if w in _SKILL_WORDS]))
+    if not words: return []
+    hits=[]
+    for doc in _all_evidence():
+        stars=doc.get('stars') if type(doc.get('stars')) is int else 0
+        for path,blob in doc['blobs'].items():
+            id=(doc['repo'] if path==ROOT_MODULE else path).split('/')[-1]; parts=search_terms(id)
+            if not (isinstance(blob,str) and PIN.fullmatch(blob)): continue
+            found=[w for w in words if any(p==w or len(w)>=3 and p.startswith(w) for p in parts)]
+            if not found: continue
+            exact=parts==typed or len(parts)==1 and parts[0] in words
+            hits.append(((-exact,-len(found),-stars,len(parts),id,doc['repo']),{'repo':_known_name(doc),'path':path,'id':id,'blob':blob,'commit':doc.get('commit'),'stars':stars or None}))
+    return [h for _,h in sorted(hits,key=lambda x:x[0])[:limit]]
+
+def known_repo(value):
+    """A collection as far as this computer knows it: its skills by name, before anything is
+    downloaded. None when it was never checked. 'partial': descriptions follow with discover_repo."""
+    repo=repo_name(value); doc=_stored_evidence(repo)
+    if not doc or doc['status']!='proven': return None
+    raw=_cached('https://api.github.com/repos/'+repo,any_age=True) or _cached('https://api.github.com/repos/'+_known_name(doc),any_age=True)
+    try: raw=json.loads(raw) if raw else {}
+    except ValueError: raw={}
+    stars=doc.get('stars') if type(doc.get('stars')) is int else raw.get('stargazers_count')
+    if type(stars) is not int or stars<MIN_STARS: return None
+    license=raw.get('license') if isinstance(raw.get('license'),dict) else {}
+    modules=[{'path':p,'blob':b,'id':re.sub(r'[^a-z0-9-]+','-',(repo if p==ROOT_MODULE else p).split('/')[-1].lower()).strip('-')[:80]} for p,b in doc['blobs'].items()]
+    name=_known_name(doc); meta=_clean_meta(doc.get('meta'))
+    return {'repo':name,'commit':doc['commit'],'stars':stars,'license':license.get('spdx_id') or '','has_license':bool(license),'owner':name.split('/')[0],
+            'description':meta['description'],'pushed_at':doc['pushed_at'],'modules':sorted(modules,key=lambda m:m['id']),'plugin':{'kind':doc['plugin'],'manifests':[]},'partial':True}
+
+def evidence_since():
+    """The first day collections were checked on this computer, or None."""
+    folder=_evidence_dir()
+    try: since=json.loads((folder/'_since.json').read_bytes())['since']
+    except (OSError,ValueError,KeyError,TypeError): return None
+    return since if isinstance(since,str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}',since) else None
+
+AVATAR_HOST="avatars.githubusercontent.com"
+AVATAR_MAX=64*1024
+AVATAR_SECONDS=7*24*3600
+_OWNER=re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
+
+def _avatar_get(owner_id):
+    """The owner's picture from GitHub's avatar host by owner id, at most AVATAR_MAX bytes; a redirect is refused."""
+    url="https://"+AVATAR_HOST+"/u/"+str(int(owner_id))+"?s=96"
+    req=urllib.request.Request(url,headers={"User-Agent":"AgentHub/3.6"})
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(req,timeout=10) as response:
+            require(urllib.parse.urlparse(response.geturl()).hostname==AVATAR_HOST,"Onverwachte afbeeldingsbron")
+            return response.read(AVATAR_MAX+1)
+    except (urllib.error.URLError,TimeoutError,OSError) as e:
+        raise HubError("Afbeelding niet bereikbaar") from e
+
+def _avatar_dir():
+    base=_api_cache_dir()
+    return base.parent/'avatars' if base else None
+
+def _owner_ids():
+    folder=_avatar_dir()
+    try: ids=json.loads((folder/'_ids.json').read_bytes()) if folder else {}
+    except (OSError,ValueError): return {}
+    return {k:v for k,v in ids.items() if isinstance(k,str) and type(v) is int and v>0} if isinstance(ids,dict) else {}
+
+def _remember_owners(raws):
+    """Owner ids from GitHub answers already fetched: an organisation's picture is found only by id."""
+    found={}
+    for raw in raws:
+        owner=raw.get('owner') if isinstance(raw,dict) else None
+        if isinstance(owner,dict) and isinstance(owner.get('login'),str) and _OWNER.fullmatch(owner['login']) and type(owner.get('id')) is int and owner['id']>0:
+            found[owner['login'].casefold()]=owner['id']
+    folder=_avatar_dir()
+    if not found or folder is None: return
+    ids=_owner_ids()
+    if all(ids.get(k)==v for k,v in found.items()): return
+    ids.update(found)
+    _write_json(folder/'_ids.json',dict(list(ids.items())[-5000:]))
+
+def _avatar_url(data):
+    """A data URL for a PNG or JPEG by its first bytes, or None for anything else or anything too large."""
+    if not isinstance(data,bytes) or len(data)>AVATAR_MAX: return None
+    kind='png' if data.startswith(b'\x89PNG\r\n\x1a\n') else 'jpeg' if data.startswith(b'\xff\xd8\xff') else None
+    return 'data:image/'+kind+';base64,'+base64.b64encode(data).decode() if kind else None
+
+def owner_avatar(owner):
+    """The owner's GitHub picture as a data URL (the app allows no outside images), kept a week; None when unknown."""
+    if not isinstance(owner,str) or not _OWNER.fullmatch(owner): return None
+    owner=owner.casefold()
+    owner_id=_owner_ids().get(owner)
+    if owner_id is None: return None
+    folder=_avatar_dir()
+    path=folder/(owner+'.json') if folder else None
+    if path:
+        try:
+            doc=json.loads(path.read_bytes())
+            if 0<=time.time()-doc['time']<AVATAR_SECONDS and (doc['url'] is None or _avatar_url(base64.b64decode(doc['url'].split(',',1)[1])) == doc['url']):
+                return doc['url']
+        except (OSError,ValueError,KeyError,TypeError,IndexError,AttributeError): pass
+    try: url=_avatar_url(_avatar_get(owner_id))
+    except HubError: return None
+    if path: _write_json(path,{'time':time.time(),'url':url})
+    return url
+
+def owner_avatars(owners):
+    owners=list(dict.fromkeys(o.casefold() for o in owners if isinstance(o,str)))[:40]
+    return dict(zip(owners,parallel(owner_avatar,owners)))
+
+def newly_proven(days=7,limit=40):
+    """Collections first proven on this computer in the last `days` days (today included), newest first."""
+    folder=_evidence_dir()
+    if folder is None: return []
+    start=(datetime.date.fromisoformat(_today())-datetime.timedelta(days=days-1)).isoformat()
+    found=[]
+    try: files=sorted(folder.glob('*.json'))
+    except OSError: return []
+    for f in files:
+        if f.name.startswith('_'): continue
+        try: doc=json.loads(f.read_bytes())
+        except (OSError,ValueError): continue
+        if not isinstance(doc,dict) or not isinstance(doc.get('repo'),str) or _stored_evidence(doc['repo']) is None: continue
+        if doc['status']=='proven' and doc['first_proven'] and doc['first_proven']>=start: found.append((doc['first_proven'],doc['repo']))
+    found.sort(key=lambda x:(-int(x[0].replace('-','')),x[1]))
+    return [repo for _,repo in found[:limit]]
+
+def skill_description(data):
+    """The description from a SKILL.md header, on one line and at most 300 characters; '' when absent."""
+    lines=data.decode('utf-8','replace').lstrip('\ufeff').splitlines()
+    if not lines or lines[0].strip()!='---': return ''
+    end=next((n for n in range(1,len(lines)) if lines[n].strip()=='---'),None)
+    if end is None: return ''
+    for n in range(1,end):
+        m=re.match(r'description\s*:[ \t]*(.*)',lines[n])
+        if not m: continue
+        value=m.group(1).strip()
+        if value in ('','>','|','>-','|-','>+','|+'):
+            rest=[]
+            for l in lines[n+1:end]:
+                if l[:1] not in (' ','\t'): break
+                rest.append(l.strip())
+            value=' '.join(x for x in rest if x)
+        if len(value)>=2 and value[0]==value[-1] and value[0] in '"\'': value=value[1:-1]
+        return ' '.join(value.split())[:300]
+    return ''
+
+# A preview of the first skills of a collection, like the App Store's screenshots.
+PREVIEW_SKILLS=6; PREVIEW_CHARS=1200
+
+def skill_preview(data):
+    """The start of a SKILL.md after its header, as plain text: at most PREVIEW_CHARS, ending at a whole line."""
+    text=data.decode('utf-8','replace').lstrip('\ufeff').replace('\r\n','\n')
+    lines=text.split('\n')
+    if lines and lines[0].strip()=='---':
+        end=next((n for n in range(1,len(lines)) if lines[n].strip()=='---'),None)
+        if end is None: return ''
+        lines=lines[end+1:]
+    clean=[''.join(c for c in l if c=='\t' or ord(c)>=32 and ord(c)!=127).rstrip() for l in lines]
+    out=[]; size=0
+    for l in clean:
+        if size+len(l)+1>PREVIEW_CHARS: break
+        out.append(l); size+=len(l)+1
+    return '\n'.join(out).strip('\n')
+
+def add_summaries(found):
+    """Each skill's own description, read from its SKILL.md in the download the page already made.
+    Without that download the skills stay as they are, without a description."""
+    try:
+        cache=shared_clone(found['repo'],found['commit'])
+        blobs=_read_blobs(cache,list(dict.fromkeys(m['blob'] for m in found['modules'][:2000] if PIN.fullmatch(m.get('blob','')))))
+    except (HubError,OSError,ValueError,subprocess.TimeoutExpired):
+        return found
+    for n,m in enumerate(found['modules']):
+        if m.get('blob') not in blobs: continue
+        m['description']=skill_description(blobs[m['blob']])
+        if n<PREVIEW_SKILLS: m['preview']=skill_preview(blobs[m['blob']])
+    return found
+
+# Recognised by file type only: a script without an extension (and without the executable bit) is not seen.
+SCRIPT_SUFFIXES={'.py','.pyw','.sh','.bash','.zsh','.fish','.ps1','.psm1','.bat','.cmd','.com','.vbs','.vbe','.wsf','.js','.mjs','.cjs','.ts',
+                 '.rb','.pl','.php','.lua','.r','.jar','.exe','.dll','.msi','.scr','.applescript','.scpt'}
+
+def repo_commits(value):
+    """The newest commits of a repository, for display only: first line, date and short sha."""
+    repo=repo_name(value); rows=github_api('repos/'+repo+'/commits',{'per_page':8}); commits=[]
+    for row in rows if isinstance(rows,list) else []:
+        try:
+            sha=row['sha']; info=row['commit']; message=info['message']; date=info['author']['date']
+            require(isinstance(sha,str) and PIN.fullmatch(sha) and isinstance(message,str) and isinstance(date,str),'Ongeldige commit')
+        except (HubError,KeyError,TypeError): continue
+        commits.append({'sha':sha[:7],'message':(message.strip().splitlines() or [''])[0][:200],'date':date[:40]})
+        if len(commits)==5: break
+    return {'repo':repo,'commits':commits}
+
+# Folders that usually hold copies of skills: translations and mirrors.
+COPY_PARTS={'docs','doc','i18n','l10n','locales','translations','examples','example','test','tests','fixtures','archive','deprecated','vendor','node_modules','dist','build'}
+
+# Plugin manifests at the repository root: a marketplace lists plugins, a plugin file makes the repo one plugin.
+MARKETPLACE_FILES=('.claude-plugin/marketplace.json','.agents/plugins/marketplace.json')
+PLUGIN_FILES=('.claude-plugin/plugin.json','plugin.json','.codex-plugin/plugin.json','.antigravity-plugin/plugin.json','.grok-plugin/plugin.json')
+
+def plugin_layout(paths):
+    have=set(paths)
+    markets=[f for f in MARKETPLACE_FILES if f in have]
+    if markets: return {'kind':'marketplace','manifests':markets}
+    plugins=[f for f in PLUGIN_FILES if f in have]
+    return {'kind':'plugin' if plugins else None,'manifests':plugins}
+
+def unique_modules(modules):
+    """One entry per skill name, preferring the main copy over translations and mirrors."""
+    def rank(m):
+        parts=[x.lower() for x in PurePosixPath(m['path']).parts[:-1]]
+        return (sum(x in COPY_PARTS or re.fullmatch(r'[a-z]{2}(?:[-_][a-z]{2,4})?',x) is not None and x not in ('ai','ui','ux','go','js','py','qa','db','os','ml') for x in parts),
+                sum(x.startswith('.') for x in parts),len(parts),m['path'])
+    best={}
+    for m in sorted(modules,key=rank):
+        best.setdefault(m['id'],m)
+    return sorted(best.values(),key=lambda m:(rank(m)[:2],m['path']))
+
+
+class HubError(Exception): pass
+# GitHub's own limit was reached: a caller may fall back to an older stored answer.
+class RateLimited(HubError): pass
+# Asked for what is stored only, and nothing is.
+class NotStored(HubError): pass
+
+def require(ok, message):
+    if not ok: raise HubError(message)
+
+def sha(data): return hashlib.sha256(data).hexdigest()
+def enc(data): return None if data is None else base64.b64encode(data).decode('ascii')
+def dec(data): return None if data is None else base64.b64decode(data, validate=True)
+def load(path, default=None):
+    data=read_file(path)
+    if data is None and default is not None: return default
+    require(data is not None, f'Bestand ontbreekt: {path}')
+    return json.loads(data.decode('utf-8'))
+
+def validate_prompt_path(path):
+    # Existing templates quote command arguments for common POSIX/Windows shells.
+    # Block path strings that would be expanded even inside double quotes.
+    require(not any(c in str(path) for c in ('"','`','$','%','!','\r','\n')) and all(ord(c)>=32 for c in str(path)), 'Werkmap of runtime bevat onveilige commandotekens; kies een normale lokale map')
+
+def safe_relative(value):
+    require(isinstance(value, str) and value and '\\' not in value and ':' not in value, f'Ongeldig pad: {value}')
+    parts = value.split('/')
+    require(all(p not in ('', '.', '..') and not p.endswith((' ', '.')) and not any(ord(c)<32 or ord(c)==127 or c in '<>"|?*' for c in p) and p.split('.')[0].upper() not in {'CON','PRN','AUX','NUL',*[f'COM{i}' for i in range(1,10)],*[f'LPT{i}' for i in range(1,10)]} for p in parts), f'Onveilig pad: {value}')
+    return Path(*parts)
+
+ROOT_MODULE='.'
+
+def check_module(value):
+    """A skill folder inside a repository; '.' is a repository that is one skill."""
+    if value!=ROOT_MODULE: safe_relative(value)
+
+def module_prefix(module):
+    return '' if module==ROOT_MODULE else module+'/'
+
+def safe_path(root, relative):
+    rel = safe_relative(relative)
+    p = root
+    parts = rel.parts
+    for n, part in enumerate(parts):
+        p = p / part
+        # One lstat per step: Windows' mount check costs a volume lookup per call.
+        try: info = os.lstat(p)
+        except (FileNotFoundError, NotADirectoryError):
+            return p.joinpath(*parts[n + 1:])
+        require(not stat.S_ISLNK(info.st_mode), f'Link/mount geweigerd: {p}')
+        if os.name == 'nt':
+            # Junctions, volume mount points and other reparse points all carry this attribute.
+            require(not (getattr(info, 'st_file_attributes', 0) & 0x400), f'Reparse point geweigerd: {p}')
+        else:
+            require(not os.path.ismount(p), f'Link/mount geweigerd: {p}')
+    return p
+
+def read_file(path):
+    if _DEFERRED and _DEFERRED.get(str(path)) is not None: return _deferred_json(_DEFERRED[str(path)])
+    require(not path.is_symlink(), f'Link geweigerd: {path}')
+    if not path.exists(): return None
+    # O_NONBLOCK prevents waiting on a swapped-in FIFO; O_NOFOLLOW rejects final symlinks.
+    fd=os.open(path, os.O_RDONLY | getattr(os,'O_BINARY',0) | getattr(os,'O_NOFOLLOW',0) | getattr(os,'O_NONBLOCK',0))
+    with os.fdopen(fd,'rb') as f:
+        info=os.fstat(f.fileno())
+        require(stat.S_ISREG(info.st_mode), f'Geen regulier bestand: {path}')
+        require(info.st_size<=LIMIT, f'Bestand te groot: {path}')
+        # Read the known size (+1 to notice growth): a fixed 64 MB buffer costs ~50 ms per file on Windows.
+        data=f.read(info.st_size+1); require(len(data)<=LIMIT, f'Bestand te groot: {path}')
+        return data
+
+def mode(path): return stat.S_IMODE(path.stat().st_mode) if path.exists() else None
+
+def atomic(path, data, perm=0o600):
+    require(not path.is_symlink(), f'Link geweigerd: {path}')
+    if data is None:
+        if path.exists(): path.unlink()
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(prefix='.agenthub-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data); f.flush(); os.fsync(f.fileno())
+        os.chmod(temp, perm if perm is not None else 0o600)
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp): os.unlink(temp)
+
+def create_file(path, data, perm=0o600):
+    """Write a new file and flush it to disk (no temporary name: its folder is not live yet)."""
+    require(not path.is_symlink(), f'Link geweigerd: {path}')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd=os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os,'O_BINARY',0) | getattr(os,'O_NOFOLLOW',0), perm)
+    with os.fdopen(fd, 'wb') as f:
+        f.write(data); f.flush(); os.fsync(f.fileno())
+    if os.name!='nt': os.chmod(path, perm)
+
+def disk_executable(rel, executable):
+    """What files_in reads back for a file written with mode 0o700 (executable) or 0o600:
+    Windows derives the bit from the extension only, other systems keep the mode."""
+    if os.name=='nt': return rel.casefold().endswith(('.exe','.bat','.cmd','.com'))
+    return bool(executable)
+
+def write_tree(base, files, sync=False):
+    """Write {relative path: (bytes, permissions)} into a folder this process just made with
+    mkdtemp. Nothing in it can be a link yet, so paths are checked as text (no lstat per
+    level), each folder is made once and every file is created new (O_EXCL)."""
+    targets=[(base/safe_relative(rel),data,perm) for rel,(data,perm) in files.items()]
+    for folder in sorted({p.parent for p,_,_ in targets},key=lambda x:len(x.parts)): folder.mkdir(parents=True,exist_ok=True)
+    flags=os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,'O_BINARY',0)|getattr(os,'O_NOFOLLOW',0)
+    for p,data,perm in targets:
+        fd=os.open(p,flags,perm)
+        with os.fdopen(fd,'wb') as f:
+            f.write(data)
+            if sync: f.flush(); os.fsync(f.fileno())
+        if os.name!='nt': os.chmod(p,perm)
+
+def scratch_write(path, data, perm=0o600):
+    """Write into a private temporary folder: no fsync or rename, nothing there must survive a crash."""
+    require(not path.is_symlink(), f'Link geweigerd: {path}')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd=os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os,'O_BINARY',0) | getattr(os,'O_NOFOLLOW',0), perm)
+    with os.fdopen(fd, 'wb') as f: f.write(data)
+
+def save(path, data):
+    if _RECORDS: _RECORDS.pop(str(path),None)
+    if _DEFERRED is not None and str(path) in _DEFERRED:
+        snapshot=marshal.dumps(data)
+        _DEFERRED[str(path)]=snapshot
+        if _RECORDS is not None: _RECORDS[str(path)]=snapshot
+        return
+    # Compact JSON uses the C encoder; indentation would use the ~10x slower Python one.
+    atomic(path, (json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(',',':'))+'\n').encode())
+
+def files_in(folder):
+    require(folder.is_dir() and not folder.is_symlink(), f'Map ontbreekt: {folder}')
+    found = {}; total=0; folded=set()
+    for p in sorted(folder.rglob('*')):
+        rel=p.relative_to(folder).as_posix(); safe_path(folder,rel)
+        parts=[x.casefold() for x in PurePosixPath(rel).parts]
+        require('.git' not in parts,'Git-metadata hoort niet in een skill')
+        if p.is_dir(): continue
+        require(p.is_file(), f'Special bestand: {p}')
+        require(rel.casefold() not in folded, f'Hoofdletterconflict: {rel}'); folded.add(rel.casefold())
+        data=read_file(p); total+=len(data)
+        require(total<=LIMIT and len(found)<10000,'Skill te groot')
+        found[rel]=(data, bool(p.stat().st_mode & 0o111))
+    require('SKILL.md' in found, 'Originele SKILL.md ontbreekt')
+    skill_metadata(found['SKILL.md'][0])
+    return found
+
+_LIBRARY_MEMO=None   # library folder -> files (content-addressed, written once)
+_DIGESTS=None        # library root -> {digest: skill folder name}
+_RECORDS=None        # manifest path -> validated JSON text
+_BLOBS=None          # Git object id -> bytes (each verified against its id)
+_LISTINGS=None       # (clone, commit) -> full file list of that commit
+_VIEWS={}            # manifest path -> (cached bytes, shared read-only catalog)
+_CATALOG=None        # skill id -> Hub whose library/<id>/SOURCE.json is refreshed at the end
+_DEFERRED=None       # path -> bytes still to write (only files registered with defer_writes)
+
+def defer_writes(path):
+    """Inside batch_reads: keep this file's saves in memory until flush_writes (or the end)."""
+    if _DEFERRED is not None: _DEFERRED.setdefault(str(path),None)
+
+def _deferred_json(snapshot):
+    return (json.dumps(marshal.loads(snapshot), ensure_ascii=False, sort_keys=True, separators=(',',':'))+'\n').encode()
+
+def flush_writes():
+    if not _DEFERRED: return
+    for key,data in list(_DEFERRED.items()):
+        if data is not None: atomic(Path(key),_deferred_json(data)); _DEFERRED[key]=None
+
+@contextlib.contextmanager
+def batch_reads():
+    """Within one store action, read each library version, the catalog and every Git
+    object once, instead of once per skill and step. Writes always go to disk."""
+    global _LIBRARY_MEMO,_DIGESTS,_RECORDS,_BLOBS,_LISTINGS,_CATALOG,_DEFERRED
+    outer=_LIBRARY_MEMO is not None
+    if not outer: _LIBRARY_MEMO,_DIGESTS,_RECORDS,_BLOBS,_LISTINGS,_CATALOG,_DEFERRED={},{},{},{},{},{},{}
+    try: yield
+    finally:
+        if not outer:
+            pending=_CATALOG; _CATALOG=None
+            try:
+                flush_writes()
+                # The per-skill SOURCE.json files are informational: write each once, at the end.
+                hubs={}
+                for name,hub in pending.items(): hubs.setdefault(id(hub),(hub,set()))[1].add(name)
+                for hub,names in hubs.values():
+                    try: hub.catalog(only=frozenset(names))
+                    except (HubError,OSError,ValueError): pass
+            finally: _LIBRARY_MEMO=_DIGESTS=_RECORDS=_BLOBS=_LISTINGS=_CATALOG=_DEFERRED=None
+
+_POOL=None
+_POOL_GUARD=threading.Lock()
+
+@contextlib.contextmanager
+def _os_file_lock(p,message):
+    """This process alone holds byte 0 of p; another holder gets HubError(message)."""
+    with p.open('a+b') as f:
+        if os.name=='nt':
+            import msvcrt
+            if p.stat().st_size==0: f.write(b'0'); f.flush()
+            f.seek(0)
+            try: msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
+            except OSError: raise HubError(message) from None
+        else:
+            import fcntl
+            try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError: raise HubError(message) from None
+        try: yield
+        finally:
+            if os.name=='nt': f.seek(0); msvcrt.locking(f.fileno(),msvcrt.LK_UNLCK,1)
+            else: fcntl.flock(f,fcntl.LOCK_UN)
+
+class SharedLocks:
+    """In the bridge's lasting process, reads run side by side and a change runs alone (the
+    bridge's own gate sees to that). The file locks keep other processes out: the first holder
+    in this process takes one, the last one gives it back."""
+    def __init__(self):
+        import threading
+        self.guard=threading.Lock(); self.held={}
+    @contextlib.contextmanager
+    def hold(self,p,message):
+        key=os.path.normcase(str(Path(p).resolve()))
+        with self.guard:
+            entry=self.held.get(key)
+            if entry is None:
+                cm=_os_file_lock(p,message); cm.__enter__()
+                entry=self.held[key]=[cm,0]
+            entry[1]+=1
+        try: yield
+        finally:
+            with self.guard:
+                entry[1]-=1
+                if entry[1]==0:
+                    del self.held[key]; entry[0].__exit__(None,None,None)
+
+SHARED_LOCKS=None  # set only by the bridge's lasting process
+
+def file_lock(p,message):
+    return SHARED_LOCKS.hold(p,message) if SHARED_LOCKS is not None else _os_file_lock(p,message)
+
+def parallel(fn,items):
+    """fn over items with up to 16 threads; file IO waits on the disk and the virus scanner,
+    not on Python. Results keep their order; the first error is raised after all finish."""
+    global _POOL
+    items=list(items)
+    import threading
+    if len(items)<4 or threading.current_thread().name.startswith('agenthub-io'): return [fn(x) for x in items]
+    import concurrent.futures
+    with _POOL_GUARD:
+        if _POOL is None: _POOL=concurrent.futures.ThreadPoolExecutor(max_workers=16,thread_name_prefix='agenthub-io')
+    futures=[_POOL.submit(fn,x) for x in items]
+    concurrent.futures.wait(futures)
+    return [f.result() for f in futures]
+
+def library_files(folder):
+    """files_in for a content-addressed library folder (digest-named, written once)."""
+    if _LIBRARY_MEMO is None: return files_in(folder)
+    key=str(folder)
+    if key not in _LIBRARY_MEMO: _LIBRARY_MEMO[key]=files_in(folder)
+    return dict(_LIBRARY_MEMO[key])
+
+def checked_files(found):
+    """The rules of files_in for files that are still in memory."""
+    result={}; total=0; folded=set()
+    for rel in sorted(found):
+        safe_relative(rel)
+        require('.git' not in [x.casefold() for x in PurePosixPath(rel).parts],'Git-metadata hoort niet in een skill')
+        require(rel.casefold() not in folded, f'Hoofdletterconflict: {rel}'); folded.add(rel.casefold())
+        data,executable=found[rel]; total+=len(data)
+        require(total<=LIMIT and len(result)<10000,'Skill te groot')
+        result[rel]=(data,bool(executable))
+    require('SKILL.md' in result, 'Originele SKILL.md ontbreekt')
+    skill_metadata(result['SKILL.md'][0])
+    return result
+
+def skill_metadata(data):
+    text=data.decode('utf-8','replace').lstrip('\ufeff'); lines=text.splitlines()
+    require(lines and lines[0].strip()=='---','SKILL.md mist een kop met naam en beschrijving')
+    end=next((i for i in range(1,len(lines)) if lines[i].strip()=='---'),None)
+    require(end is not None,'SKILL.md mist een kop met naam en beschrijving')
+    metadata={}
+    for line in lines[1:end]:
+        m=re.match(r'([A-Za-z_][A-Za-z0-9_-]*)\s*:[ \t]*(.*)',line)
+        if m and not line[:1].isspace(): metadata.setdefault(m.group(1),m.group(2))
+    name=metadata.get('name','').strip()
+    if len(name)>=2 and name[0]==name[-1] and name[0] in '"\'': name=name[1:-1]
+    require(name,'SKILL.md heeft geen naam')
+    if not ID.fullmatch(name):
+        name=re.sub(r'[^a-z0-9]+','-',name.lower()).strip('-')[:80]
+        require(ID.fullmatch(name),'SKILL.md heeft geen bruikbare naam')
+    return name,metadata
+
+def tree_hash(files):
+    return sha(json.dumps([[k, sha(v[0])] for k,v in sorted(files.items())],separators=(',',':'),ensure_ascii=False).encode())
+
+def mode_hash(files):
+    return sha(json.dumps([[k,bool(v[1])] for k,v in sorted(files.items())],separators=(',',':'),ensure_ascii=False).encode())
+
+def skill_name(files):
+    return skill_metadata(files['SKILL.md'][0])[0]
+
+# Git is a trust boundary. Do not load ambient repository/global/system configuration,
+# hooks, credentials, proxy commands, or previously writable bare-repository configs.
+def git_environment():
+    env={k:v for k,v in os.environ.items() if not k.upper().startswith(('GIT_','GCM_','SSH_'))}
+    env.update(GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL=os.devnull,GIT_CONFIG_SYSTEM=os.devnull,GIT_TERMINAL_PROMPT='0',GIT_NO_REPLACE_OBJECTS='1')
+    return env
+
+GIT_FLAGS=['-c','protocol.allow=never','-c','protocol.https.allow=always','-c','protocol.file.allow=never','-c','protocol.ext.allow=never','-c','credential.helper=','-c','core.hooksPath='+os.devnull,'-c','http.followRedirects=false','-c','http.sslVerify=true','-c','fetch.fsckObjects=true','--literal-pathspecs']
+
+def run(cmd, timeout=120, data=None):
+    # No shell; bound retained output and avoid inherited Git configuration.
+    git=cmd[0]=='git'
+    with tempfile.TemporaryDirectory(prefix='agenthub-cmd-') as td, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as inp:
+        if data is not None: inp.write(data); inp.seek(0)
+        proc=subprocess.run(cmd,stdout=out,stderr=err,timeout=timeout,check=False,env=git_environment() if git else None,cwd=td if git else None,stdin=inp if data is not None else subprocess.DEVNULL)
+        err.seek(0); detail=err.read(1200).decode(errors='replace')
+        require(proc.returncode==0,f'Commando mislukt ({proc.returncode}): {cmd[0]}: {detail}')
+        size=os.fstat(out.fileno()).st_size; require(size<=LIMIT,'Commando-uitvoer te groot')
+        out.seek(0); data=out.read(size)
+        return data
+
+def git_head(repo):
+    require(GITHUB.fullmatch(repo),'Ongeldige GitHub-bron')
+    raw=run(['git',*GIT_FLAGS,'ls-remote',repo,'HEAD'],30).decode().split()
+    require(len(raw)>=2 and PIN.fullmatch(raw[0]),'HEAD-pin onbekend'); return raw[0]
+
+def _github_git_url(repo):
+    return 'https://github.com/'+repo_name(repo)
+
+def remote_head(repo,branch):
+    """The newest commit of the default branch, via Git (no API limit)."""
+    require(isinstance(branch,str) and branch and len(branch)<=255 and not branch.startswith('-')
+            and not any(ord(c)<33 or c in '~^:?*[\\' for c in branch),'Ongeldige standaardbranch')
+    out=network(run,['git',*GIT_FLAGS,'ls-remote','--',_github_git_url(repo),'refs/heads/'+branch],60).decode('ascii','replace').split()
+    require(len(out)==2 and out[1]=='refs/heads/'+branch and PIN.fullmatch(out[0]),'Standaardbranch niet gevonden')
+    return out[0]
+
+_TREES={}
+
+def network(fn,*args):
+    """Retry once after a dropped connection; a second failure is reported."""
+    try: return fn(*args)
+    except (HubError,subprocess.TimeoutExpired):
+        time.sleep(1)
+        return fn(*args)
+
+def remote_tree(repo,commit):
+    """All paths of one commit with mode, type and object id."""
+    require(PIN.fullmatch(commit),'Ongeldige commit')
+    # The file list of an exact commit never changes: look it up once per process.
+    key=(repo_name(repo).casefold(),commit)
+    if key not in _TREES: _TREES[key]=network(_remote_tree,repo,commit)
+    return [dict(n) for n in _TREES[key]]
+
+def _remote_tree(repo,commit):
+    # The download made for the file list is kept: installing from it needs no second one.
+    key=(repo_name(repo).casefold(),commit)
+    cache=_CLONES.get(key)
+    if cache is None or not cache.is_dir(): cache=_kept(repo,commit)
+    if cache is None:
+        cache=_new_cache(); fetch_git_commit(cache,_github_git_url(repo),commit,partial=True)
+    _CLONES[key]=cache
+    raw=run(['git',*GIT_FLAGS,'-C',str(cache),'ls-tree','-r','-t','-z','--full-tree',commit])
+    nodes=[]
+    for item in raw.split(b'\0'):
+        if not item: continue
+        meta,sep,path=item.partition(b'\t'); require(sep,'Ongeldige Git-tree')
+        mode_,kind,oid=meta.decode('ascii').split()
+        nodes.append({'path':path.decode('utf-8','replace'),'mode':mode_,'type':kind,'sha':oid})
+        require(len(nodes)<=100000,'Repository te groot om veilig te controleren')
+    return nodes
+
+# One download per repository and commit per engine process: installing all 40
+# skills of a plugin fetches the repository once, not 40 times.
+_CLONES={}
+_CLONE_ROOT=None
+
+_REPO_SIZE={}      # repository size in KB, as GitHub reports it
+_PARTIAL=set()     # downloads that hold the folder structure; file contents come on request
+_HAVE={}           # per partial download: the file contents already fetched
+PARTIAL_FROM_KB=8000  # from this size, fetching only the chosen skills' files beats one full download
+_DOWNLOADS=None       # the app's folder for kept downloads (set by the bridge); None: this process only
+KEEP_DOWNLOADS=12; KEEP_SECONDS=7*24*3600; IN_USE_SECONDS=600
+
+def use_downloads(folder):
+    """Keep complete downloads of small repositories here, one per exact commit: opening a
+    skill page downloads it once and installing that version needs no network."""
+    global _DOWNLOADS
+    _DOWNLOADS=Path(folder) if folder is not None else None
+
+def _rmtree(folder):
+    # Git marks its object files read-only; Windows refuses to delete those until that is lifted.
+    def retry(fn,path,_):
+        try: os.chmod(path,stat.S_IWRITE); fn(path)
+        except OSError: pass
+    shutil.rmtree(folder,onexc=retry)
+
+def _kept_name(repo,commit):
+    return sha(repo_name(repo).casefold().encode())[:16]+'-'+commit
+
+def _kept(repo,commit):
+    """A kept, complete download of exactly this commit, or None."""
+    if _DOWNLOADS is None: return None
+    folder=_DOWNLOADS/_kept_name(repo,commit)
+    cache=folder/'repo.git'
+    if not (folder.is_dir() and not folder.is_symlink() and (cache/'HEAD').is_file()): return None
+    try: os.utime(folder)
+    except OSError: pass
+    return cache
+
+def _keep(repo,commit,cache):
+    """Move a complete download made in the downloads folder to its commit's name."""
+    if _DOWNLOADS is None or str(cache) in _PARTIAL or cache.parent.parent!=_DOWNLOADS: return cache
+    final=_DOWNLOADS/_kept_name(repo,commit)
+    try: os.rename(cache.parent,final)
+    except OSError:
+        if _kept(repo,commit) is None: return cache
+        _rmtree(cache.parent)  # another window kept the same commit first
+    try:
+        entries=sorted((p for p in _DOWNLOADS.iterdir() if p.is_dir() and not p.is_symlink()),key=lambda p:p.stat().st_mtime,reverse=True)
+        now=time.time()
+        for n,p in enumerate(entries):
+            age=now-p.stat().st_mtime
+            if age<IN_USE_SECONDS: continue
+            if n>=KEEP_DOWNLOADS or age>KEEP_SECONDS or p.name.startswith('.tmp-'): _rmtree(p)
+    except OSError: pass
+    return final/'repo.git'
+
+def _new_cache(keep=False):
+    global _CLONE_ROOT
+    if keep and _DOWNLOADS is not None:
+        _DOWNLOADS.mkdir(parents=True,exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix='.tmp-',dir=_DOWNLOADS))/'repo.git'
+    if _CLONE_ROOT is None: _CLONE_ROOT=tempfile.TemporaryDirectory(prefix='agenthub-clones-',ignore_cleanup_errors=True)
+    cache=Path(tempfile.mkdtemp(prefix='c',dir=_CLONE_ROOT.name))/'repo.git'
+    return cache
+
+def _large(repo):
+    return _REPO_SIZE.get(repo_name(repo).casefold(),0)>=PARTIAL_FROM_KB
+
+def shared_clone(repo,commit):
+    key=(repo_name(repo).casefold(),commit)
+    if key in _CLONES and _CLONES[key].is_dir(): return _CLONES[key]
+    kept=_kept(repo,commit)
+    if kept is not None:
+        _CLONES[key]=kept; return kept
+    cache=_new_cache(keep=not _large(repo))
+    try: fetch_git_commit(cache,repo,commit)
+    except (HubError,subprocess.TimeoutExpired):
+        _rmtree(cache.parent); time.sleep(1)
+        cache=_new_cache(keep=not _large(repo)); fetch_git_commit(cache,repo,commit)
+    cache=_keep(repo,commit,cache)
+    _CLONES[key]=cache
+    return cache
+
+def _fetch(cache,url,ref,partial):
+    git=['git',*GIT_FLAGS,'-C',str(cache)]
+    run(['git',*GIT_FLAGS,'init','--bare','--template=',str(cache)])
+    if partial:
+        # A promisor remote: Git may fetch file contents from it, and only from it.
+        # Written straight into the new config: each Git process costs time on Windows.
+        require(re.fullmatch(r'https://github\.com/[A-Za-z0-9._/-]+',url),'Ongeldig adres')
+        with open(cache/'config','a',encoding='utf-8',newline='\n') as config:
+            config.write('[remote "origin"]\n\turl = %s\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n\tpromisor = true\n\tpartialclonefilter = blob:none\n'%url)
+        run(git+['-c','fetch.fsckObjects=false','fetch','--depth=1','--filter=blob:none','--no-tags','origin',ref],180)
+        _PARTIAL.add(str(cache))
+    else:
+        run(git+['fetch','--depth=1','--no-tags','--',url,ref],300)
+    # What was fetched must itself be a commit: its id and that of the commit it points to are the same.
+    ids=run(git+['rev-parse','FETCH_HEAD','FETCH_HEAD^{commit}']).decode().split()
+    commit=ids[0] if ids else ''
+    require(len(ids)==2 and PIN.fullmatch(commit) and ids[1]==commit,'Geen commitobject')
+    return commit
+
+def fetch_git_commit(cache,repo,commit,partial=None):
+    """One exact commit; without file contents when asked, or for a large repository."""
+    require(PIN.fullmatch(commit),'Ongeldige commit')
+    got=_fetch(cache,_github_git_url(repo),commit,_large(repo) if partial is None else partial)
+    require(got==commit,'Commit verschilt')
+
+def fetch_git_branch(cache,repo,branch):
+    """The newest commit of a branch, downloaded in the same step; returns its id."""
+    return _fetch(cache,_github_git_url(repo),'refs/heads/'+branch,_large(repo))
+
+def clone_branch(repo,branch):
+    require(isinstance(branch,str) and branch and len(branch)<=255 and not branch.startswith('-')
+            and not any(ord(c)<33 or c in '~^:?*[\\' for c in branch),'Ongeldige standaardbranch')
+    def attempt():
+        cache=_new_cache(keep=not _large(repo))
+        try: return cache,fetch_git_branch(cache,repo,branch)
+        except BaseException: _rmtree(cache.parent); raise
+    cache,commit=network(attempt)
+    _CLONES[(repo_name(repo).casefold(),commit)]=_keep(repo,commit,cache)
+    return commit
+
+def _fetch_blobs(cache,oids):
+    """Fetch the contents of these files into a partial download, all in one request."""
+    if str(cache) not in _PARTIAL: return
+    have=_HAVE.setdefault(str(cache),set())
+    need=[o for o in dict.fromkeys(oids) if o not in have]
+    if not need: return
+    for start in range(0,len(need),20000):
+        part=need[start:start+20000]
+        network(run,['git',*GIT_FLAGS,'-C',str(cache),'-c','fetch.negotiationAlgorithm=noop','-c','fetch.fsckObjects=false',
+                     'fetch','-q','--no-tags','--no-write-fetch-head','--recurse-submodules=no','--filter=blob:none','--stdin','origin'],
+                300,('\n'.join(part)+'\n').encode('ascii'))
+        have.update(part)
+
+def _blob_sizes(cache,oids):
+    out=run(['git',*GIT_FLAGS,'-C',str(cache),'cat-file','--batch-check'],60,('\n'.join(oids)+'\n').encode('ascii'))
+    sizes={}
+    for line in out.decode('ascii').splitlines():
+        oid,kind,size=line.split(); require(kind=='blob','Git-blob verschilt'); sizes[oid]=size
+    return sizes
+
+def _listing(cache,commit,module=None):
+    """(path, mode, type, object id, size) for the files of a commit, or of one folder."""
+    git=['git',*GIT_FLAGS,'-C',str(cache)]
+    sized=str(cache) not in _PARTIAL  # asking a partial download for sizes would fetch every file
+    raw=run(git+['ls-tree','-r','-z',*(['-l'] if sized else []),'--full-tree',commit]+(['--',module] if module and module!=ROOT_MODULE else []))
+    nodes=[]
+    for item in raw.split(b'\0'):
+        if not item: continue
+        meta,sep,path=item.partition(b'\t'); require(sep,'Ongeldige Git-tree')
+        mode_,kind,oid,*rest=meta.decode('ascii').split(); size=rest[0] if rest else '0'
+        nodes.append((path.decode('utf-8','replace'),mode_,kind,oid,size))
+        require(len(nodes)<=200000,'Repository te groot om veilig te controleren')
+    return nodes
+
+def _read_blobs(cache,oids):
+    """{object id: bytes} with one Git process; every object is checked against its id."""
+    _fetch_blobs(cache,oids)
+    git=['git',*GIT_FLAGS,'-C',str(cache)]
+    out=run(git+['cat-file','--batch'],120,('\n'.join(oids)+'\n').encode('ascii'))
+    result={}; pos=0
+    for oid in oids:
+        end=out.index(b'\n',pos); head=out[pos:end].decode('ascii').split()
+        require(len(head)==3 and head[0]==oid and head[1]=='blob','Git-blob verschilt')
+        size=int(head[2]); data=out[end+1:end+1+size]
+        require(len(data)==size and out[end+1+size:end+2+size]==b'\n','Git-blob verschilt')
+        require(hashlib.sha1(b'blob '+str(size).encode()+b'\0'+data).hexdigest()==oid,'Git-blob verschilt')
+        result[oid]=data; pos=end+2+size
+    return result
+
+def _commit_listing(cache,commit,module):
+    if _LISTINGS is None: return _listing(cache,commit,module)
+    key=(str(cache),commit)
+    if key not in _LISTINGS: _LISTINGS[key]=_listing(cache,commit)
+    if module==ROOT_MODULE: return list(_LISTINGS[key])
+    return [n for n in _LISTINGS[key] if n[0]==module or n[0].startswith(module+'/')]
+
+def prefetch_skills(repo,commit,modules):
+    """Inside batch_reads: download the files of all chosen skill folders with one Git call
+    (in chunks of at most 32 MB), so each skill no longer starts its own Git processes."""
+    if _BLOBS is None or not modules: return
+    cache=shared_clone(repo,commit)
+    key=(str(cache),commit)
+    if key not in _LISTINGS: _LISTINGS[key]=_listing(cache,commit)
+    prefixes=tuple(module_prefix(m) for m in modules)
+    listing=_LISTINGS[key]
+    if str(cache) in _PARTIAL:
+        # One request for the files of every chosen skill; then their sizes are known.
+        wanted=[oid for path,mode_,kind,oid,_ in listing if kind=='blob' and path.startswith(prefixes) and PIN.fullmatch(oid)]
+        _fetch_blobs(cache,wanted)
+        sizes=_blob_sizes(cache,list(dict.fromkeys(wanted))) if wanted else {}
+        listing=[(p,m,k,o,sizes.get(o,'0')) for p,m,k,o,_ in listing]
+    chunk=[]; size=0
+    for path,mode_,kind,oid,length in listing:
+        if kind!='blob' or not path.startswith(prefixes) or not PIN.fullmatch(oid) or oid in _BLOBS or oid in chunk: continue
+        chunk.append(oid); size+=int(length)
+        if size>=32*1024*1024 or len(chunk)>=5000:
+            _BLOBS.update(_read_blobs(cache,chunk)); chunk=[]; size=0
+    if chunk: _BLOBS.update(_read_blobs(cache,chunk))
+
+def read_git_tree(cache,commit,module):
+    # Read actual committed blobs, not git archive (export-ignore/export-subst can change contents).
+    entries=[]; total=0; folded=set()
+    for path,mode_,kind,oid,size in _commit_listing(cache,commit,module):
+        if kind!='blob' or mode_ not in ('100644','100755') or not PIN.fullmatch(oid) or '.git' in path.lower().split('/'): continue
+        try: safe_relative(path)
+        except HubError: continue
+        if path.casefold() in folded: continue
+        require(len(entries)<10000,'Skill heeft te veel bestanden'); folded.add(path.casefold())
+        total+=int(size); require(total<=LIMIT,'Skill is groter dan 64 MB')
+        entries.append((path,mode_,oid))
+    result={}
+    if not entries: return result
+    if str(cache) in _PARTIAL:
+        known=_BLOBS if _BLOBS is not None else {}
+        todo=[oid for _,_,oid in entries if oid not in known]
+        _fetch_blobs(cache,todo)
+        if todo: require(sum(int(s) for s in _blob_sizes(cache,list(dict.fromkeys(todo))).values())<=LIMIT,'Skill is groter dan 64 MB')
+    known=_BLOBS if _BLOBS is not None else {}
+    missing=list(dict.fromkeys(oid for _,_,oid in entries if oid not in known))
+    # One Git process for all files that were not prefetched; every blob is checked against its hash.
+    fresh=_read_blobs(cache,missing) if missing else {}
+    for path,mode_,oid in entries:
+        result[path]=(known[oid] if oid in known else fresh[oid],mode_=='100755')
+    return result
+
+_NOTICES={}
+
+def root_notices(cache,commit):
+    """{name: (data, executable)} for the licence and notice files at the root of one commit.
+
+    Looked up once per repository version (two Git processes), not per skill."""
+    key=(str(cache),commit)
+    if key in _NOTICES: return dict(_NOTICES[key])
+    git=['git',*GIT_FLAGS,'-C',str(cache)]
+    raw=run(git+['ls-tree','-z','--full-tree',commit])
+    wanted=[]
+    for item in raw.split(b'\0'):
+        if not item: continue
+        meta,sep,path=item.partition(b'\t'); require(sep,'Ongeldige Git-tree')
+        mode_,kind,oid=meta.decode('ascii').split(); name=path.decode('utf-8','replace')
+        if name in ROOT_NOTICES and kind=='blob' and mode_ in ('100644','100755') and PIN.fullmatch(oid):
+            wanted.append((name,mode_,oid))
+    result={}
+    if wanted:
+        _fetch_blobs(cache,[oid for _,_,oid in wanted])
+        out=run(git+['cat-file','--batch'],60,('\n'.join(oid for _,_,oid in wanted)+'\n').encode('ascii'))
+        pos=0
+        for name,mode_,oid in wanted:
+            end=out.index(b'\n',pos); head=out[pos:end].decode('ascii').split()
+            require(len(head)==3 and head[0]==oid and head[1]=='blob','Git-blob verschilt')
+            size=int(head[2]); data=out[end+1:end+1+size]
+            require(len(data)==size and hashlib.sha1(b'blob '+str(size).encode()+b'\0'+data).hexdigest()==oid,'Git-blob verschilt')
+            require(size<=LIMIT,'Bestand te groot')
+            result[name]=(data,mode_=='100755'); pos=end+2+size
+    _NOTICES[key]=result
+    return dict(result)
+
+def _library_holder(base,digest):
+    """The library folder (skill id) that already holds this exact version, if any."""
+    if _DIGESTS is not None:
+        key=str(base)
+        if key not in _DIGESTS:
+            index={}
+            with os.scandir(base) as entries:
+                for e in sorted(entries,key=lambda e:e.name):
+                    if not ID.fullmatch(e.name) or re.fullmatch('[a-f0-9]{64}',e.name) or not e.is_dir(follow_symlinks=False): continue
+                    with os.scandir(e.path) as versions:
+                        for v in versions:
+                            if re.fullmatch('[a-f0-9]{64}',v.name) and v.is_dir(follow_symlinks=False): index.setdefault(v.name,e.name)
+            _DIGESTS[key]=index
+        return _DIGESTS[key].get(digest)
+    for name in sorted(os.listdir(base)):
+        if ID.fullmatch(name) and not re.fullmatch('[a-f0-9]{64}',name) and os.path.isdir(os.path.join(base,name,digest)):
+            return name
+    return None
+
+class Hub:
+    def __init__(self, root=ROOT, home=None):
+        self.root=Path(root).resolve(); self.home=Path(home or Path.home()).expanduser().resolve()
+        require(self.home.is_dir() and self.home!=Path(self.home.anchor),'Ongeldige home')
+        self.manifest=safe_path(self.root,'manifest.json'); self.config=safe_path(self.root,'config.json')
+        self.state=safe_path(self.root,'state/'+sha(str(self.home).encode())[:20]); self.state.mkdir(parents=True,exist_ok=True)
+        self.ledger=safe_path(self.state,'ledger.json'); self.pending=safe_path(self.state,'pending.json'); self.last=safe_path(self.state,'last.json')
+    @contextlib.contextmanager
+    def lock(self):
+        # Single package-wide lock: manifest and all deployments share it.
+        p=safe_path(self.root,'state/lock'); p.parent.mkdir(exist_ok=True)
+        with file_lock(p,'Andere beheeroperatie actief'): yield
+    def records(self):
+        key=str(self.manifest)
+        if _RECORDS is not None and key in _RECORDS: return marshal.loads(_RECORDS[key])
+        doc=load(self.manifest); require(doc.get('schema')==1,'Onbekend manifestformaat'); items=doc['skills']
+        ids=[r['id'] for r in items]; require(len(ids)==len(set(ids)) and all(ID.fullmatch(i) for i in ids),'Dubbele/ongeldige skill-ID')
+        for r in items:
+            require(set(r['agents'])<=set(ADAPTERS) and r['scope'] in SCOPES and r['status'] in ('pending','staged','approved','disabled'),'Ongeldige registratie: '+r['id'])
+            require(set(r['agents'])<=set(supported_targets(r)), 'Toewijzing buiten gekozen doelplatforms: '+r['id'])
+            if release_only(r): r['scope']='release'
+        if _RECORDS is not None: _RECORDS[key]=marshal.dumps(doc)
+        return doc
+    def view(self):
+        """The catalog for reading only (no copy inside a store action); never change it."""
+        key=str(self.manifest)
+        if _RECORDS is not None and key in _RECORDS:
+            cached=_VIEWS.get(key)
+            if cached is None or cached[0] is not _RECORDS[key]:
+                cached=(_RECORDS[key],marshal.loads(_RECORDS[key])); _VIEWS[key]=cached
+            return cached[1]
+        return self.records()
+    def entry(self, doc, name):
+        r=next((x for x in doc['skills'] if x['id']==name),None); require(r is not None,f'Onbekende skill: {name}'); return r
+    def cache_folder(self,digest,skill_id=None):
+        require(isinstance(digest,str) and re.fullmatch('[a-f0-9]{64}',digest),'Ongeldige bronhash')
+        base=safe_path(self.root,'library'); base.mkdir(exist_ok=True)
+        legacy=safe_path(self.root,'library/'+digest)
+        if legacy.is_dir(): return legacy
+        if skill_id is not None:
+            require(ID.fullmatch(skill_id),'Ongeldige skill-ID')
+            target=safe_path(self.root,'library/'+skill_id+'/'+digest)
+            if target.is_dir(): return target
+        hit=_library_holder(base,digest)
+        if hit is not None: return safe_path(self.root,'library/'+hit+'/'+digest)
+        require(skill_id is not None,'Bronversie ontbreekt: '+digest)
+        return safe_path(self.root,'library/'+skill_id+'/'+digest)
+    def catalog(self,only=None):
+        """Explicit, local named folders; pending records never contain fake SKILL.md."""
+        if isinstance(only,str) and _CATALOG is not None:
+            _CATALOG[only]=self
+            return []
+        wanted={only} if isinstance(only,str) else only
+        def entry(r):
+            folder=safe_path(self.root,'library/'+r['id']); folder.mkdir(parents=True,exist_ok=True)
+            c=r.get('candidate',r); digest=c.get('digest'); version=None
+            if digest:
+                p=self.cache_folder(digest,r['id'])
+                if p.is_dir(): version=str(p.relative_to(self.root))
+            item={k:r[k] for k in ('id','title','category','status','scope','enabled','agents','repo','path','source','section','candidate_source','supported_agents') if k in r}
+            item['local_version']=version; item['candidate_status']=c['status']; item['digest']=digest
+            data=(json.dumps(item,ensure_ascii=False,indent=2,sort_keys=True)+'\n').encode()
+            target=safe_path(self.root,'library/'+r['id']+'/SOURCE.json')
+            if read_file(target)!=data: atomic(target,data)
+            return {'id':r['id'],'folder':str(folder),'version':str(self.root/version) if version else None,'status':c['status']}
+        # Each skill has its own SOURCE.json: written side by side.
+        return parallel(entry,[r for r in self.records()['skills'] if wanted is None or r['id'] in wanted])
+    def revoked(self,digest):
+        return digest is not None and digest in load(safe_path(self.root,'control/revocations.json'),[])
+    def approved_files(self,r):
+        require(not self.revoked(r.get('digest')) and r.get('digest') not in r.get('revoked_digests',[]),'Bronversie ingetrokken: '+r['id'])
+        require(r['status']=='approved' and re.fullmatch('[a-f0-9]{64}',r.get('digest','')),'Skill niet goedgekeurd: '+r['id'])
+        folder=self.cache_folder(r['digest'],r['id']); fs=library_files(folder)
+        require(tree_hash(fs)==r['digest'],'Skillintegriteit mislukt: '+r['id'])
+        recorded=(r.get('review') or {}).get('mode_hash')
+        require(recorded==mode_hash(fs) if recorded else not any(v[1] for v in fs.values()),'Uitvoerbare bestandsrechten gewijzigd of niet beoordeeld: '+r['id'])
+        if is_online(r):
+            require(security_evidence(r,fs)['status']!='blocked','Online skill geblokkeerd; nieuwe veiligheidsreview vereist: '+r['id'])
+            require((r.get('review') or {}).get('security_policy')==SECURITY_POLICY,'Online skill moet opnieuw worden goedgekeurd: '+r['id'])
+        return fs
+    def stage(self,doc,r,folder,provenance,files=None):
+        library=safe_path(self.root,'library'); library.mkdir(exist_ok=True)
+        temp=None
+        try:
+            def write_copy(content):
+                folder_=Path(tempfile.mkdtemp(prefix='.stage-',dir=library))
+                write_tree(folder_,{k:(v[0],0o700 if v[1] else 0o600) for k,v in content.items()})
+                return folder_
+            if files is not None:
+                # What files_in would read back, without reading every file again.
+                temp=write_copy(files); fs=checked_files({k:(v[0],disk_executable(k,v[1])) for k,v in files.items()})
+            else:
+                fs=files_in(folder)
+            digest=tree_hash(fs); name=skill_name(fs)
+            dest=self.cache_folder(digest,r['id']); dest.parent.mkdir(parents=True,exist_ok=True)
+            if dest.exists():
+                existing=library_files(dest); require(tree_hash(existing)==digest and mode_hash(existing)==mode_hash(fs),'Cache beschadigd of bestandsrechten verschillen')
+            else:
+                if temp is None:
+                    temp=write_copy(fs); require(tree_hash(files_in(temp))==digest,'Kopie beschadigd')
+                os.replace(temp,dest); temp=None
+                if _LIBRARY_MEMO is not None: _LIBRARY_MEMO[str(dest)]=dict(fs)
+                if _DIGESTS is not None and str(dest.parent.parent) in _DIGESTS: _DIGESTS[str(dest.parent.parent)].setdefault(digest,dest.parent.name)
+        finally:
+            if temp is not None and temp.exists(): shutil.rmtree(temp)
+        candidate=dict(status='staged',digest=digest,native_name=name,provenance={**provenance,'mode_hash':mode_hash(fs)},review=None)
+        if r['status']=='approved': r['candidate']=candidate
+        else: r.update(candidate)
+        save(self.manifest,doc); self.catalog(only=r['id']); print('STAGED, nog niet actief:',r['id'],digest,dest)
+    def prepare_all(self):
+        ids=[r['id'] for r in self.records()['skills'] if r.get('enabled') and r.get('repo') and r.get('path') and (r['category'] in ('core','specialist','custom') or r['category']=='tool' and r.get('candidate_source',{}).get('skill_md_git_blob'))]
+        return self.prepare_core(ids)
+    def prepare_core(self,selected=None):
+        results=[]
+        blocked_repos={}
+        network_blocked=None
+        records=self.records()['skills']
+        if selected is not None: require(set(selected)<=set(r['id'] for r in records),'Onbekende skillselectie')
+        for r in records:
+            if (r['category']!='core' if selected is None else r['id'] not in selected) or r['status'] in ('approved','staged') or not r.get('enabled'): continue
+            if r['category'] not in ('core','specialist','custom','optimization') and not (r['category']=='tool' and r.get('candidate_source',{}).get('skill_md_git_blob')): continue
+            if network_blocked:
+                results.append({'id':r['id'],'status':'blocked','reason':network_blocked}); continue
+            if r.get('repo') in blocked_repos:
+                results.append({'id':r['id'],'status':'blocked','reason':blocked_repos[r['repo']]}); continue
+            try:
+                require(r.get('repo') and GITHUB.fullmatch(r['repo']) and r.get('path'),'Bronpad niet vastgesteld')
+                commit=r.get('candidate_source',{}).get('commit')
+                if not commit and is_online(r): commit=discover_repo(r['repo'])['commit']
+                if not commit:
+                    commit=git_head(r['repo'])
+                self.fetch(r['id'],commit); results.append({'id':r['id'],'status':'staged','commit':commit})
+            except (HubError,OSError,ValueError,subprocess.TimeoutExpired) as e:
+                reason=str(e); results.append({'id':r['id'],'status':'blocked','reason':reason})
+                if 'Could not resolve host' in reason or 'Temporary failure in name resolution' in reason or 'getaddrinfo' in reason: network_blocked='Netwerk/DNS niet beschikbaar; resterende downloads uitgesteld.'
+                elif 'fetch' in reason and 'repository' in reason.lower(): blocked_repos[r.get('repo')]=reason
+        save(self.state/'prepare-core.json',results); print(json.dumps(results,ensure_ascii=False,indent=2)); return results
+    def reuse_reviewed_pin(self,r,commit,module):
+        # Only a previously approved revision of this exact source and module is a hit.
+        # Apply the same hard checks as installation, including a fresh local byte/mode
+        # verification and the current policy. Never reuse a popularity or name match.
+        p=r.get('provenance') or {}; saved=r.get('candidate_source') or {}
+        if not (is_online(r) and r['status']=='approved' and p.get('commit')==commit
+                and p.get('repo')==r.get('repo') and p.get('path')==module
+                and module==r.get('path')):
+            return False
+        stored_blob=(p.get('security') or {}).get('blob')
+        if not isinstance(stored_blob,str) or not PIN.fullmatch(stored_blob):
+            return False
+        try:
+            fs=self.approved_files(r)
+            data=fs['SKILL.md'][0]
+            actual=hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
+            return actual==stored_blob and (saved.get('commit')!=commit
+                   or not saved.get('skill_md_git_blob') or saved['skill_md_git_blob']==actual)
+        except (HubError,OSError,ValueError):
+            return False
+    def fetch(self,name,commit=None,path_override=None,*,_checked_tree=None):
+        doc=self.records(); r=self.entry(doc,name)
+        repo=r.get('repo'); module=path_override or r.get('path')
+        require(not path_override or not r.get('path') or path_override==r['path'],'Vastgelegd bronpad mag niet via download worden vervangen')
+        require(repo and GITHUB.fullmatch(repo) and module,'Gebruik GitHub HTTPS en een exact modulepad')
+        if not commit:
+            commit=r.get('candidate_source',{}).get('commit')
+        if not commit and is_online(r):
+            _checked_tree=discover_repo(repo,exact_module=module)
+            commit=_checked_tree['commit']
+        if not commit:
+            commit=git_head(repo)
+        require(PIN.fullmatch(commit),'Gebruik een volledige commit-SHA')
+        check_module(module)
+        if self.reuse_reviewed_pin(r,commit,module):
+            print('Deze exacte versie is al gecontroleerd en lokaal beschikbaar:',name)
+            return 'reviewed'
+        require(shutil.which('git'),'Git ontbreekt')
+        quality=None
+        if is_online(r):
+            require(module==r.get('path'),'Online bronpad mag niet buiten de gecontroleerde module worden gewijzigd')
+            # Only callers within this process can supply the fresh, exact
+            # discovery result; the IPC and CLI accept no proof or response cache.
+            discovery=_checked_tree if _checked_tree is not None else discover_repo(repo,commit,module)
+            selected=next((x for x in discovery['modules'] if x['path']==module),None)
+            require(selected is not None,'Skillmodule voldoet niet aan het veiligheidsfilter')
+            quality=discovery['security']; expected_blob=selected['blob']
+        if True:
+            cache=shared_clone(repo,commit)
+            committed=read_git_tree(cache,commit,module)
+            prefix=module_prefix(module)
+            require(prefix+'SKILL.md' in committed,'Originele SKILL.md ontbreekt in commit')
+            fs={}
+            for path,(data,executable) in committed.items():
+                require(path.startswith(prefix),'Git-tree buiten module')
+                fs[path[len(prefix):]]=(data,executable)
+            fs=checked_files(fs); meta=r.get('candidate_source',{})
+            if meta.get('commit')==commit and meta.get('skill_md_git_blob') and module==r.get('path'):
+                data=fs['SKILL.md'][0]; blob=hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest(); require(blob==meta['skill_md_git_blob'],'Upstream SKILL.md blobhash verschilt')
+            if quality is not None:
+                data=fs['SKILL.md'][0]; blob=hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest(); require(blob==expected_blob,'Online SKILL.md wijkt af van gecontroleerde GitHub-blob')
+            audit=safe_path(self.root,'state/source-evidence/'+sha((repo+commit).encode())); audit.mkdir(parents=True,exist_ok=True)
+            fold=(lambda x:x.casefold()) if os.name=='nt' else (lambda x:x)
+            for name,(data,executable) in root_notices(cache,commit).items():
+                kept=safe_path(audit,name)
+                if read_file(kept)!=data: atomic(kept,data)
+                # Like a file copied beside the skill: only when the skill has no entry of that name.
+                if fold(name) not in {fold(k.split('/',1)[0]) for k in fs}: fs[name]=(data,False)
+            if r['status']!='approved': r['path']=module
+            provenance={'repo':repo,'commit':commit,'path':module,'repository_license_evidence':str(audit.relative_to(self.root))}
+            if quality is not None:
+                fs=checked_files(fs)
+                if quality.get('license') in (None,'NOASSERTION'):
+                    quality={**quality,'license':license_from_text(fs) or quality.get('license') or 'NOASSERTION'}
+                provenance['security']={**quality,'digest':tree_hash(fs),'blob':expected_blob}
+            self.stage(doc,r,None,provenance,files=fs)
+            if quality is not None:
+                report=security_evidence({**r,**r.get('candidate',r)},fs)
+                require(report['status']!='blocked','Download mislukt: '+ '; '.join(x['reason'] for x in report['findings'][:3]))
+    def import_local(self,name,folder,source):
+        doc=self.records(); r=next((x for x in doc['skills'] if x['id']==name),None)
+        require(ID.fullmatch(name) and not re.fullmatch('[a-f0-9]{64}',name),'Ongeldige skill-ID')
+        require(r is None or not is_online(r),'Online bron kan niet door lokale import worden vervangen; kies een nieuwe skill-ID')
+        if r is None:
+            r={'id':name,'title':name,'category':'custom','scope':'task','agents':list(ADAPTERS),'status':'pending','enabled':True,'keywords':name.split('-')}; doc['skills'].append(r)
+        self.stage(doc,r,Path(folder).expanduser().resolve(),{'local_source':source})
+    def online_consent_license(self,r,c,fs):
+        # A plain-language confirmation is offered only for an exact staged
+        # GitHub text pin with official source and license evidence.
+        if not is_online(r) or c.get('status')!='staged': return None
+        p=c.get('provenance') or {}; e=p.get('security') or {}; digest=c.get('digest')
+        if not (digest and not self.revoked(digest) and digest not in r.get('revoked_digests',[])
+                and e.get('policy')==SECURITY_POLICY and e.get('digest')==digest
+                and isinstance(p.get('commit'),str) and PIN.fullmatch(p['commit'])
+                and isinstance(p.get('repo'),str) and GITHUB.fullmatch(p['repo']) and p['repo']==r.get('repo')
+                and p.get('path') and p['path']==r.get('path')
+                and p.get('mode_hash')==mode_hash(fs)):
+            return None
+        if not isinstance(e.get('blob'),str) or not PIN.fullmatch(e['blob']): return None
+        data=fs['SKILL.md'][0]
+        if hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()!=e['blob']: return None
+        saved=r.get('candidate_source') or {}
+        if saved.get('commit')==p['commit'] and saved.get('skill_md_git_blob') not in (None,e['blob']): return None
+        return e.get('license') or 'NOASSERTION'
+    def trust_online_pin(self,name,digest):
+        self.approve(name,digest,'','Gebruiker heeft deze exacte bronversie expliciet vertrouwd via AgentHub',answer='explicit-pin-trust')
+    def record_checked_download(self,name):
+        """Keep first verified text downloads as library-only, never install or activate."""
+        r=self.entry(self.records(),name)
+        if not (is_online(r) and r['status']=='staged' and not r.get('candidate')
+                and not r.get('previous_pin') and r.get('digest')):
+            return False
+        review=self.review_inventory(name)
+        if not review['can_trust']:
+            return False
+        self.approve(name,review['digest'],'','Exacte download gecontroleerd op bron, licentie, integriteit en tekstinhoud',
+                     answer='verified-text-download')
+        return True
+    def review_inventory(self,name):
+        r=self.entry(self.records(),name); c=r.get('candidate',r); require(c.get('digest'),'Nog geen lokale bron')
+        folder=self.cache_folder(c['digest'],r['id']); fs=library_files(folder); require(tree_hash(fs)==c['digest'],'Cache beschadigd')
+        security=security_evidence({**r,**c},fs)
+        license_id=self.online_consent_license(r,c,fs) if security['status']!='blocked' else None
+        return {'can_trust':license_id is not None,'trust_license':license_id,'id':name,'folder':str(folder),'digest':c['digest'],'provenance':c.get('provenance'),'files':[{'path':k,'sha256':sha(v[0]),'bytes':len(v[0]),'executable':v[1]} for k,v in fs.items()],'security':security,'online_import':is_online(r),'review_required':['exacte upstream pin en volledige noodzakelijke resources','licentie en commercieel gebruik (ook repositoryniveau en assets)','scripts, dependency- en netwerkgedrag, hooks en metadata','platformcompatibiliteit, negatieve triggers, tests','geen extra skills of onbeoordeelde uitvoering']}
+    def approve(self,name,digest,license_text,review,*,answer=None):
+        doc=self.records(); r=self.entry(doc,name)
+        candidate=r.get('candidate',r)
+        consent=answer in ('explicit-pin-trust','verified-text-download')
+        if answer=='verified-text-download':
+            require(candidate is r and not r.get('previous_pin') and not release_only(r),
+                    'Een download mag een actieve of eerdere bronversie niet vervangen')
+        require(candidate['status']=='staged' and candidate['digest']==digest and len(review.strip())>=10 and (consent or license_text.strip()),'Vereist: staged, exacte hash, licentie en inhoudelijke review')
+        require(not self.revoked(digest) and digest not in r.get('revoked_digests',[]),'Ingetrokken hash kan niet opnieuw worden goedgekeurd')
+        fs=library_files(self.cache_folder(digest,r['id'])); require(tree_hash(fs)==digest,'Cache beschadigd')
+        proof=(candidate.get('provenance') or {}).get('mode_hash')
+        require(not proof or proof==mode_hash(fs),'Bestandsrechten gewijzigd sinds staging; haal bron opnieuw op')
+        if is_online(r):
+            sec=security_evidence({**r,**candidate},fs); require(sec['status']!='blocked','Goedkeuring geblokkeerd: '+ '; '.join(f['path']+': '+f['reason'] for f in sec['findings'][:10]))
+        if consent:
+            license_text=self.online_consent_license(r,candidate,fs)
+            require(license_text is not None,'Vertrouwen op basis van één bevestiging is alleen beschikbaar voor een exact geverifieerde online tekstskill.')
+        if candidate is not r:
+            r['previous_pin']={k:r.get(k) for k in ('digest','native_name','provenance','review','path')}; r.update(candidate); r.pop('candidate',None); r['path']=r.get('provenance',{}).get('path',r.get('path'))
+        if answer=='verified-text-download': r['scope']='reference'
+        r.update(status='approved',review={'license':license_text,'evidence':review,'security_policy':SECURITY_POLICY if is_online(r) else None,'mode_hash':mode_hash(fs),'time':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),**({'method':answer} if consent else {})}); save(self.manifest,doc); self.catalog(only=r['id'])
+    def restore_pin(self,name):
+        doc=self.records(); r=self.entry(doc,name); prev=r.get('previous_pin'); require(prev and prev.get('digest'),'Geen vorige pin')
+        require(tree_hash(files_in(self.cache_folder(prev['digest'],r['id'])))==prev['digest'],'Vorige pin beschadigd')
+        self.approved_files({**r,**prev,'status':'approved'})
+        current={k:r.get(k) for k in ('digest','native_name','provenance','review','path')}; r.update(prev); r['previous_pin']=current; r['status']='approved'; r.pop('candidate',None); save(self.manifest,doc); self.catalog(only=r['id'])
+    def configure(self,name,scope=None,agents=None,enabled=None,remove=False,supported_agents=None):
+        doc=self.records(); r=self.entry(doc,name)
+        require(not release_only(r) or scope in (None,'release'),'NL/EU-skill blijft uitsluitend voor online releases')
+        require(scope!='release' or release_only(r),'Release-scope is gereserveerd voor de juridische skill')
+        require(scope in (None,*SCOPES),'Ongeldige scope')
+        if scope in ('task','reference') and r['scope']!=scope:
+            ledger=load(self.ledger,{})
+            self._validate_ledger(ledger)
+            installed_names={r.get('native_name'),(r.get('previous_pin') or {}).get('native_name')} - {None}
+            require(not any(entry['kind']=='skill'
+                            and any(rel.startswith(ADAPTERS[entry['agent']][2]+'/'+native+'/')
+                                    for native in installed_names)
+                            for rel,entry in ledger.items()),
+                    'Verwijder deze skill eerst uit je AI-app via Installatie beheren.')
+        if scope is not None: r['scope']=scope
+        if supported_agents is not None: r['supported_agents']=platform_targets(supported_agents)
+        if agents is not None: r['agents']=platform_targets(agents,True)
+        require(set(r['agents'])<=set(supported_targets(r)), 'Toewijzing buiten gekozen doelplatforms')
+        if enabled is True: require(not self.revoked(r.get('digest')) and r.get('digest') not in r.get('revoked_digests',[]),'Ingetrokken bronversie')
+        if enabled is not None: r['enabled']=enabled
+        if remove: doc['skills'].remove(r)
+        save(self.manifest,doc)
+        if remove:
+            p=safe_path(self.root,'library/'+name+'/SOURCE.json')
+            if p.exists(): p.unlink()
+        self.catalog()
+    def instructions(self,agent, overrides=None):
+        validate_prompt_path(self.root); validate_prompt_path(ROOT); validate_prompt_path(Path(sys.executable))
+        def source(key):
+            if overrides is not None and key in overrides: return overrides[key].strip()
+            return read_file(safe_path(self.root,'instructions/'+key+'.md')).decode('utf-8').strip()
+        custom=source('common')
+        text=POLICY_BASELINE
+        extra=source(agent)
+        text+='\nAlleen vlak vóór een expliciet gevraagde online deployment, publieke release of publicatie: voer `"'+str(sys.executable)+'" "'+str(ROOT/'install.py')+'" --workspace "'+str(self.root)+'" release-check --agent '+agent+'` uit. Lees dan de teruggegeven originele juridische skill en voer de releasecontrole uit; publiceer niet bij ontbrekend bewijs. Bij gewone ontwikkeling, lokaal testen, prototypen, refactoring en bugfixes: geen NL/EU-skill, juridische checklist of automatische juridische correcties.'
+        if custom and custom not in (LEGACY_COMMON,POLICY_BASELINE): text+='\nEigen algemene instructies (binnen de bovenstaande grenzen):\n'+custom
+        if extra: text+='\nEigen platforminstructies (binnen de bovenstaande grenzen):\n'+extra
+        require('<!-- AGENTHUB:' not in text,'Gereserveerde marker in instructies')
+        return (b'---\ntrigger: always_on\n---\n' if agent=='antigravity' else b'')+BEGIN+text.encode()+END
+    def plan(self,agents,reset=False,repair_missing=False,*,instruction_only=False,instruction_overrides=None):
+        require(not self.pending.exists(),'Onderbroken transactie: voer recover uit')
+        old=load(self.ledger,{}); self._validate_ledger(old); desired={k:v for k,v in old.items() if v['agent'] not in agents or (instruction_only and v['kind']=='skill')}; targets={}; missing=[]
+        cfg={}; records=[]; seen=set()
+        if not reset:
+            cfg=load(self.config); require(cfg.get('schema')==1 and set(cfg['platforms'])<=set(ADAPTERS),'Ongeldige config')
+            if instruction_only:
+                require(set(agents)<=set(cfg['platforms']),'Selecteer ingeschakelde AI-apps.')
+            else:
+                records=self.records()['skills']
+                require(not any(cfg.get('optimization',{}).get(k) for k in ('rtk','ponytail','caveman')),'Onbewezen optimalisatie: gebruik afzonderlijke benchmarkprofielen')
+        for a in agents:
+            _,instr,skillroot=ADAPTERS[a]
+            # Refuse non-default env overrides rather than silently target wrong profile.
+            if a=='codex' and os.environ.get('CODEX_HOME') and self.home==Path.home().resolve(): require(Path(os.environ['CODEX_HOME']).expanduser().resolve()==self.home/'.codex','Afwijkende CODEX_HOME; handmatige adaptercontrole nodig')
+            if a=='claude' and os.environ.get('CLAUDE_CONFIG_DIR') and self.home==Path.home().resolve(): require(Path(os.environ['CLAUDE_CONFIG_DIR']).expanduser().resolve()==self.home/'.claude','Afwijkende CLAUDE_CONFIG_DIR; handmatige adaptercontrole nodig')
+            if not reset and a in cfg['platforms']:
+                if a=='codex':
+                    override=read_file(safe_path(self.home,'.codex/AGENTS.override.md'))
+                    require(not override or not override.strip(),'Codex AGENTS.override.md heeft voorrang; AgentHub wijzigt dit niet. Controleer het bestand handmatig.')
+                block=self.instructions(a,instruction_overrides)
+                if a=='antigravity':
+                    require(len(block)<=24000,'De Antigravity-regel is groter dan 24.000 bytes. Verkort de aanwijzingen.')
+                desired[instr]={'agent':a,'kind':'instruction','block':enc(block)}
+                if instruction_only: continue
+                for r in records:
+                    if not r.get('enabled') or a not in r['agents'] or r['scope']=='reference': continue
+                    if release_only(r): continue # No release skill read or requirement during routine setup.
+                    if r['status']!='approved':
+                        if r['category']=='core': missing.append((a,r['id']))
+                        continue
+                    try: fs=self.approved_files(r)
+                    except HubError:
+                        if is_online(r): continue # quarantine legacy/revoked managed skill on next setup
+                        raise
+                    if r['scope']!='native' or skill_name(fs)==LEGAL_ID: continue
+                    require(r['category']!='optimization','Optimalisatietool niet automatisch native activeren')
+                    name=skill_name(fs)
+                    if not native_skill_name_supported(a,name): continue
+                    key=(a,name)
+                    require(key not in seen,'Dubbele native skillnaam: '+name); seen.add(key)
+                    prefix=skillroot+'/'+name+'/'
+                    folder=safe_path(self.home,prefix.rstrip('/'))
+                    if folder.exists():
+                        for f in folder.rglob('*'):
+                            rel=f.relative_to(self.home).as_posix(); safe_path(self.home,rel)
+                            if not f.is_dir(): require(rel in old and old[rel]['agent']==a,'Bestaande niet-beheerde skill: '+str(folder))
+                    for rel,(data,executable) in fs.items():
+                        dest=prefix+rel; desired[dest]={'agent':a,'kind':'skill','hash':sha(data)}; targets[dest]=(data,0o700 if executable else 0o600)
+        changes=[]
+        for rel in sorted(set(old)|set(desired)):
+            before=old.get(rel); after=desired.get(rel)
+            owner=(before or after)['agent']
+            if owner not in agents or (instruction_only and (before or after)['kind']=='skill'): continue
+            path=safe_path(self.home,rel); current=read_file(path); perm=mode(path)
+            if (before or after)['kind']=='instruction':
+                orig=current or b''
+                if before:
+                    block=dec(before['block'])
+                    if not (current is None and (repair_missing or reset)):
+                        require(orig.count(block)==1,'Beheerd instructieblok gewijzigd/verdwenen: '+rel); orig=orig.replace(block,b'',1)
+                else: require(BEGIN.strip() not in orig and END.strip() not in orig,'Onbekende AgentHub-markers: '+rel)
+                if after and owner=='antigravity': require(not orig,'Antigravity gebruikt een eigen regelbestand; bestaande inhoud niet overschrijven: '+rel)
+                new=orig+dec(after['block']) if after else (orig or None)
+                newmode=perm or 0o600
+            else:
+                if before: require((current is None and (repair_missing or reset)) or (current is not None and sha(current)==before['hash']),'Beheerd skillbestand gewijzigd/verdwenen: '+rel)
+                else: require(current is None,'Niet-beheerd bestand bestaat: '+rel)
+                new,newmode=targets.get(rel,(None,None))
+            if current!=new: changes.append({'path':rel,'before':enc(current),'after':enc(new),'before_mode':perm,'after_mode':newmode})
+        return {'old':old,'new':desired,'changes':changes,'missing_core':missing}
+    def _selection(self, r):
+        return {k:r[k] for k in ('scope','enabled','agents')}
+
+    def _skill_revision(self, r):
+        fields={k:v for k,v in r.items() if k not in ('scope','enabled','agents')}
+        return sha(json.dumps(fields,sort_keys=True,separators=(',',':')).encode())
+
+    def _focused_record(self, doc, meta):
+        require(isinstance(meta,dict) and set(meta)=={'id','name','revision','before','after'},'Ongeldig skillplan')
+        r=self.entry(doc,meta['id'])
+        name=meta['name']
+        require(isinstance(name,str) and ID.fullmatch(name) and r.get('native_name')==name
+                and self._skill_revision(r)==meta['revision'],'De skill is gewijzigd; bekijk opnieuw.')
+        download_only=(r.get('review') or {}).get('method')=='verified-text-download'
+        require(not release_only(r) and (r['scope'] not in ('reference','release') or download_only)
+                and r['category'] not in ('optimization','reference','group','agent-reference'),
+                'Deze skill is niet beschikbaar voor directe installatie.')
+        # Only approved skills can be placed, so only those can claim a folder name.
+        require(not any(x['id']!=r['id'] and x.get('native_name')==name and x.get('status')=='approved' for x in doc['skills']),
+                'Twee skills gebruiken dezelfde installatienaam. Los dit eerst op in de bibliotheek.')
+        for key in ('before','after'):
+            selection=meta[key]
+            require(isinstance(selection,dict) and set(selection)=={'scope','enabled','agents'}
+                    and type(selection['enabled']) is bool and selection['scope'] in (('task','native','reference') if download_only else ('task','native')),
+                    'Ongeldige skillkeuze')
+            selected=platform_targets(selection['agents'],True)
+            require(set(selected)<=set(supported_targets(r)),'Toewijzing buiten gekozen doelplatforms')
+        require(self._selection(r) in (meta['before'],meta['after']),'De skillkeuze is gewijzigd; bekijk opnieuw.')
+        return r
+
+    def plan_skill(self, name, selected, restore=None):
+        tx=self.plan_skills([(name,selected,restore)])
+        tx['focused_skill']=tx.pop('focused_skills')[0]
+        return tx
+
+    def plan_skills(self, selections):
+        """One transaction that places or removes several approved skills.
+
+        Every skill gets the same checks as a single-skill plan; the ledger, the
+        journal and the files are handled once for the whole batch."""
+        require(not self.pending.exists(),'Er is een onderbroken wijziging. Herstel die eerst.')
+        require(isinstance(selections,list) and 0<len(selections)<=1000,'Kies een of meer skills.')
+        doc=self.records()
+        cfg=load(self.config)
+        require(cfg.get('schema')==1,'Onbekend configuratieformaat')
+        enabled_apps=set(platform_targets(cfg['platforms'],True))
+        old=load(self.ledger,{})
+        self._validate_ledger(old)
+        metas=[]; desired=dict(old); writes={}; owned_all={}; names=set()
+        for item in selections:
+            name,selected=item[0],item[1]; restore=item[2] if len(item)>2 else None
+            r=self.entry(doc,name)
+            targets=platform_targets(selected,True)
+            require(set(targets)<=enabled_apps,'Een gekozen AI-app is uitgeschakeld in AgentHub.')
+            if targets:
+                require(not any(cfg.get('optimization',{}).get(k) for k in ('rtk','ponytail','caveman')),
+                        'Onbewezen optimalisaties staan aan. Schakel die eerst uit.')
+            before=self._selection(r)
+            after=restore if restore is not None else {'scope':'native' if targets else before['scope'],'enabled':bool(targets),'agents':targets}
+            meta={'id':name,'name':r.get('native_name'),'revision':self._skill_revision(r),'before':before,'after':after}
+            self._focused_record(doc,meta)
+            native=meta['name']
+            require(native not in names,'Twee gekozen skills gebruiken dezelfde installatienaam.'); names.add(native)
+            require(all(native_skill_name_supported(a,native) for a in targets),
+                    'Deze skillnaam is voorbehouden aan de aanbieder.')
+            prefixes={a:root+'/'+native+'/' for a,(_,_,root) in ADAPTERS.items()}
+            previous=(r.get('previous_pin') or {}).get('native_name')
+            if previous and previous!=native:
+                require(not any(p.startswith(ADAPTERS[v['agent']][2]+'/'+previous+'/') for p,v in old.items()
+                                if v['kind']=='skill'),'De vorige versie gebruikt een andere installatienaam. Gebruik de bestaande installatiecontrole.')
+            owned={p:v for p,v in old.items() if v['kind']=='skill' and p.startswith(prefixes[v['agent']])}
+            affected=set(targets)|{v['agent'] for v in owned.values()}
+            for a in affected:
+                env={'codex':('CODEX_HOME','.codex'),'claude':('CLAUDE_CONFIG_DIR','.claude')}.get(a)
+                if env and os.environ.get(env[0]) and self.home==Path.home().resolve():
+                    require(Path(os.environ[env[0]]).expanduser().resolve()==self.home/env[1],
+                            'Je AI-app gebruikt een afwijkend profiel. AgentHub laat dit ongemoeid.')
+            for path in owned: desired.pop(path,None)
+            owned_all.update(owned)
+            if targets:
+                fs=self.approved_files(r)
+                require(skill_name(fs)==native and native!=LEGAL_ID,'Onjuiste installatienaam.')
+                for a in targets:
+                    prefix=prefixes[a]
+                    folder=safe_path(self.home,prefix.rstrip('/'))
+                    if folder.exists():
+                        require(folder.is_dir(),'De skilllocatie is geen map.')
+                        for f in folder.rglob('*'):
+                            path=f.relative_to(self.home).as_posix()
+                            safe_path(self.home,path)
+                            if not f.is_dir():
+                                require(path in owned,'Er staat al een bestand dat AgentHub niet beheert. Niets is gewijzigd.')
+                    for resource,(data,executable) in fs.items():
+                        dest=prefix+resource
+                        writes[dest]=(data,0o700 if executable else 0o600)
+                        desired[dest]={'agent':a,'kind':'skill','hash':sha(data)}
+            metas.append(meta)
+        changes=[]
+        paths=sorted(set(owned_all)|set(writes))
+        def current(rel):
+            p=safe_path(self.home,rel); present=read_file(p)
+            return present,(mode(p) if present is not None else None)
+        found=dict(zip(paths,parallel(current,paths)))
+        for rel in paths:
+            present,perm=found[rel]
+            if rel in owned_all:
+                require(present is not None and sha(present)==owned_all[rel]['hash'],
+                        'Een beheerd skillbestand is buiten AgentHub gewijzigd of verwijderd. Niets is overschreven.')
+            else:
+                require(present is None,'Er staat al een bestand dat AgentHub niet beheert.')
+            data,permissions=writes.get(rel,(None,None))
+            if present!=data:
+                changes.append({'path':rel,'before':enc(present),'after':enc(data),'before_mode':perm,'after_mode':permissions})
+            elif data is not None and os.name!='nt':
+                require(perm==permissions,'De bestandsrechten zijn buiten AgentHub gewijzigd. Niets is overschreven.')
+        return {'old':old,'new':desired,'changes':changes,'missing_core':[],'focused_skills':metas}
+
+    @staticmethod
+    def focused(tx):
+        """The skills a transaction is limited to; empty for a full setup transaction."""
+        if tx.get('focused_skills') is not None:
+            require(isinstance(tx['focused_skills'],list) and tx['focused_skills'] and tx.get('focused_skill') is None,'Ongeldig skillplan')
+            return tx['focused_skills']
+        return [tx['focused_skill']] if tx.get('focused_skill') else []
+
+    def _validate_ledger(self,ledger):
+        require(isinstance(ledger,dict) and len(ledger)<=300000,'Ongeldige ledger')
+        folded=set()
+        for rel,v in ledger.items():
+            require(isinstance(v,dict) and v.get('agent') in ADAPTERS and v.get('kind') in ('instruction','skill'),'Ongeldige ledger-eigenaar')
+            require(rel.casefold() not in folded,'Hoofdletterconflict in ledger'); folded.add(rel.casefold())
+            safe_relative(rel); _,instr,root=ADAPTERS[v['agent']]
+            if v['kind']=='instruction':
+                require(rel==instr,'Instructie buiten beheerscope')
+                block=dec(v.get('block')); require(block and block.count(BEGIN)==1 and block.count(END)==1 and block.endswith(END) and (block.startswith(BEGIN) or block.startswith(b'---\ntrigger: always_on\n---\n'+BEGIN)),'Ongeldig beheerd instructieblok')
+            else:
+                require(rel.startswith(root+'/'),'Skill buiten beheerscope')
+                name,sep,resource=rel[len(root)+1:].partition('/')
+                require(sep and ID.fullmatch(name) and resource and re.fullmatch('[a-f0-9]{64}',v.get('hash','')),'Ongeldige skillregistratie in ledger')
+    def _validate_tx(self,tx):
+        require(isinstance(tx,dict) and isinstance(tx.get('changes'),list),'Ongeldige transactie')
+        self._validate_ledger(tx['old']); self._validate_ledger(tx['new'])
+        require(load(self.ledger,{}) in (tx['old'],tx['new']),'Transactie hoort niet bij actuele ledger')
+        metas=self.focused(tx)
+        if metas:
+            doc=self.records()
+            for meta in metas: self._focused_record(doc,meta)
+            names={meta['name'] for meta in metas}
+            require(len(names)==len(metas),'Twee gekozen skills gebruiken dezelfde installatienaam.')
+            touched={c['path'] for c in tx['changes']}
+            for path in set(tx['old'])|set(tx['new']):
+                prior=tx['old'].get(path); later=tx['new'].get(path)
+                if prior==later and path not in touched: continue
+                owner=prior or later
+                root=ADAPTERS[owner['agent']][2]+'/'
+                require(owner['kind']=='skill' and path.startswith(root) and path[len(root):].split('/',1)[0] in names,
+                        'Transactie wijzigt iets anders dan de gekozen skill.')
+        changes=tx['changes']; paths=[c['path'] for c in changes]
+        require(len(paths)==len(set(paths)) and len(paths)<=300000,'Dubbele of te grote transactie')
+        require(set(paths)<=set(tx['old'])|set(tx['new']),'Transactie bevat onbekende paden')
+        for c in changes:
+            for field,ledger in (('before',tx['old']),('after',tx['new'])):
+                data=dec(c[field]); info=ledger.get(c['path']); perm=c[field+'_mode']
+                require(perm is None or type(perm) is int and 0<=perm<=0o777,'Onveilige bestandsmodus in transactie')
+                if data is not None and info:
+                    if info['kind']=='skill': require(sha(data)==info['hash'],'Transactiehash wijkt af')
+                    else: require(data.count(dec(info['block']))==1,'Transactie mist beheerd instructieblok')
+                elif data is not None and not info:
+                    other=(tx['new'] if field=='before' else tx['old']).get(c['path'])
+                    require(other and other['kind']=='instruction','Niet-beheerde skillinhoud in transactie')
+            before=tx['old'].get(c['path']); after=tx['new'].get(c['path']); owned=before or after
+            if owned and owned['kind']=='instruction':
+                a=dec(c['before']) or b''; b=dec(c['after']) or b''
+                if before: a=a.replace(dec(before['block']),b'',1)
+                if after: b=b.replace(dec(after['block']),b'',1)
+                require(a==b,'Transactie zou niet-beheerde instructies wijzigen')
+        for c in tx['changes']:
+            owned=tx['old'].get(c['path']) or tx['new'].get(c['path']); require(owned and owned['agent'] in ADAPTERS,'Onbekende transactie-eigenaar')
+            _,instr,skillroot=ADAPTERS[owned['agent']]
+            require(c['path']==instr if owned['kind']=='instruction' else c['path'].startswith(skillroot+'/') and len(c['path'].split('/'))>len(skillroot.split('/'))+1,'Transactiepad buiten AgentHub-scope')
+            safe_path(self.home,c['path'])
+    def _skill_folders(self,tx):
+        """{skill folder: its changes} for the skill files of a transaction."""
+        folders={}
+        for c in tx['changes']:
+            owner=tx['old'].get(c['path']) or tx['new'].get(c['path'])
+            if not owner or owner.get('kind')!='skill' or owner.get('agent') not in ADAPTERS: continue
+            root_=ADAPTERS[owner['agent']][2]
+            if not c['path'].startswith(root_+'/'): continue
+            folders.setdefault(root_+'/'+c['path'][len(root_)+1:].split('/',1)[0],[]).append(c)
+        return folders
+    def _absent(self,tx,field):
+        """Changes whose file must not exist yet (field is None) and whose whole skill folder is
+        missing: one look at the folder answers for every file in it."""
+        absent=set()
+        for folder,group in self._skill_folders(tx).items():
+            if all(c[field] is None for c in group):
+                target=safe_path(self.home,folder)
+                if not target.exists() and not target.is_symlink(): absent.update(id(c) for c in group)
+        return absent
+    def _transition(self,tx,forward=True,*,validated=False):
+        if not validated: self._validate_tx(tx)
+        src,dst=('before','after') if forward else ('after','before')
+        # Check entire transaction before touching anything. Interrupted transactions may be mixed.
+        for c in tx['changes']:
+            owned=tx['old'].get(c['path']) or tx['new'].get(c['path']); require(owned and owned['agent'] in ADAPTERS,'Onbekende transactie-eigenaar')
+            _,instr,skillroot=ADAPTERS[owned['agent']]
+            require(c['path']==instr if owned['kind']=='instruction' else c['path'].startswith(skillroot+'/') and len(c['path'].split('/'))>len(skillroot.split('/'))+1,'Transactiepad buiten AgentHub-scope')
+        def check(c):
+            cur=read_file(safe_path(self.home,c['path']))
+            require(cur in (dec(c[src]),dec(c[dst])),'Extern gewijzigde file, herstel gestopt: '+c['path'])
+        absent=self._absent(tx,src)
+        parallel(check,[c for c in tx['changes'] if id(c) not in absent])
+        def write(c):
+            p=safe_path(self.home,c['path']); target=dec(c[dst])
+            if read_file(p)!=target: atomic(p,target,c[dst+'_mode'])
+        # Different files, so their order does not matter; an instruction file is written alone.
+        skills=[c for c in tx['changes'] if (tx['old'].get(c['path']) or tx['new'].get(c['path']))['kind']=='skill']
+        others=[c for c in tx['changes'] if (tx['old'].get(c['path']) or tx['new'].get(c['path']))['kind']!='skill']
+        for c in (others if forward else list(reversed(others))): write(c)
+        single=[]; new=[]
+        for folder,group in self._skill_folders(tx).items():
+            if all(id(c) in absent and c[dst] is not None for c in group):
+                new.append((safe_path(self.home,folder),group))
+            else:
+                single.extend(group)
+        self._new_folders(new,dst)
+        parallel(write,single if forward else list(reversed(single)))
+        built={id(c) for _,group in new for c in group}
+        def verify(c):
+            require(read_file(safe_path(self.home,c['path']))==dec(c[dst]),'Controle na schrijven mislukt: '+c['path'])
+        parallel(verify,[c for c in tx['changes'] if id(c) not in built])
+        save(self.ledger,tx['new' if forward else 'old'])
+        metas=self.focused(tx)
+        if metas:
+            doc=self.records(); dirty=False
+            for meta in metas:
+                record=self._focused_record(doc,meta)
+                selection=meta['after' if forward else 'before']
+                if self._selection(record)!=selection:
+                    record.update(selection); dirty=True
+            if dirty: save(self.manifest,doc)
+        # Remove only empty, previously owned skill subdirectories, never shared roots.
+        for c in tx['changes']:
+            if dec(c[dst]) is None and (tx['old'].get(c['path']) or tx['new'].get(c['path']) or {}).get('kind')=='skill':
+                p=safe_path(self.home,c['path']).parent
+                stop=safe_path(self.home,ADAPTERS[(tx['old'].get(c['path']) or tx['new'][c['path']])['agent']][2])
+                while p!=stop and p!=self.home:
+                    try: p.rmdir()
+                    except OSError: break
+                    p=p.parent
+    def _new_folders(self,new,field):
+        """Create whole new skill folders: each is built and flushed in one private folder next
+        to its skills folder, then renamed into place. An app never sees a half-written skill."""
+        stagings={}
+        try:
+            for target,_ in new:
+                if target.parent not in stagings:
+                    target.parent.mkdir(parents=True,exist_ok=True)
+                    stagings[target.parent]=Path(tempfile.mkdtemp(prefix='.agenthub-new-',dir=target.parent.parent))
+            def build(item):
+                target,group=item; prefix=len(target.relative_to(self.home).as_posix())+1
+                write_tree(stagings[target.parent]/target.name,{c['path'][prefix:]:(dec(c[field]),c[field+'_mode'] if c[field+'_mode'] is not None else 0o600) for c in group},sync=True)
+            parallel(build,new)
+            for target,_ in new:
+                require(not target.exists() and not target.is_symlink(),'Er staat al een map met deze naam. Niets is overschreven.')
+                os.rename(stagings[target.parent]/target.name,target)
+        finally:
+            for staging in stagings.values(): shutil.rmtree(staging,ignore_errors=True)
+    def apply(self,tx,allow_pending=False):
+        flush_writes()  # the catalog is on disk before any app folder changes
+        require(allow_pending or not tx['missing_core'],'Kernskills ontbreken; gebruik --allow-pending uitsluitend voor gedeeltelijke installatie')
+        if not tx['changes'] and tx['old']==tx['new'] and not any(m['before']!=m['after'] for m in self.focused(tx)): print('Geen wijzigingen (idempotent).'); return
+        self._validate_tx(tx)
+        def unchanged(c): require(read_file(safe_path(self.home,c['path']))==dec(c['before']),'Bestand gewijzigd sinds plan: '+c['path'])
+        absent=self._absent(tx,'before')
+        parallel(unchanged,[c for c in tx['changes'] if id(c) not in absent])
+        save(self.pending,tx)
+        try: self._transition(tx,validated=True); flush_writes(); save(self.last,tx); self.pending.unlink()
+        except BaseException:
+            try: self._transition(tx,False); self.pending.unlink()
+            except BaseException: print('Herstel geblokkeerd; pending.json bewaard.',file=sys.stderr)
+            raise
+    def recover(self):
+        require(self.pending.exists(),'Geen onderbroken transactie')
+        tx=load(self.pending); self._validate_tx(tx)
+        changed=[c for c in tx['changes'] if c['before'] is not None and (tx['old'].get(c['path']) or {}).get('kind')=='skill' and read_file(safe_path(self.home,c['path']))!=dec(c['before'])]
+        if changed:
+            doc=self.records()
+            for meta in self.focused(tx):
+                self._focused_record(doc,meta).update(meta['before'])
+            records=doc['skills']
+            for c in changed:
+                owned=tx['old'][c['path']]; a=owned['agent']; prefix=ADAPTERS[a][2]+'/'
+                native,_,resource=c['path'][len(prefix):].partition('/')
+                require(native!=LEGAL_ID,'Herstel zou oude juridische discovery herstellen; handmatig veilig herstel vereist')
+                matches=[r for r in records if r.get('native_name')==native and r.get('enabled') and r.get('scope')=='native' and r.get('status')=='approved' and a in r['agents'] and a in supported_targets(r)]
+                ok=False
+                for r in matches:
+                    for version in (r, {**r,**(r.get('previous_pin') or {})}):
+                        try: fs=self.approved_files(version)
+                        except (HubError,OSError,ValueError): continue
+                        if resource in fs and sha(fs[resource][0])==owned['hash']: ok=True
+                require(ok,'Herstel zou een ingetrokken of niet-toegewezen skill opnieuw activeren; transactie behouden voor handmatig herstel')
+        self._transition(tx,False); self.pending.unlink()
+        for meta in self.focused(tx): self.refresh_skill_catalog(meta['id'])
+    def refresh_skill_catalog(self,id):
+        try: self.catalog(only=id)
+        except (HubError,OSError,ValueError): return False
+        return True
+    def rollback(self):
+        require(not self.pending.exists() and self.last.exists(),'Geen beschikbare rollback of herstel nodig')
+        tx=load(self.last); self._validate_tx(tx); require(load(self.ledger,{})==tx['new'],'Ledger is veranderd')
+        for c in tx['changes']: require(read_file(safe_path(self.home,c['path']))==dec(c['after']),'Extern gewijzigd: '+c['path'])
+        metas=self.focused(tx)
+        if metas:
+            doc=self.records(); items=[]
+            for meta in metas:
+                r=self._focused_record(doc,meta)
+                require(self._selection(r)==meta['after'],'De skillkeuze is ondertussen gewijzigd.')
+                selected=[a for a,(_,_,root) in ADAPTERS.items() if root+'/'+meta['name']+'/SKILL.md' in tx['old']]
+                items.append((meta['id'],selected,meta['before']))
+            reverse=self.plan_skills(items)
+            def changes(plan, field):
+                return {c['path']:(c[field],c[field+'_mode']) for c in plan['changes']}
+            require(reverse['new']==tx['old'] and changes(reverse,'after')==changes(tx,'before'),
+                    'Een exacte terugdraaiing is niet meer mogelijk.')
+            self.apply(reverse,True)
+            for meta in metas: self.refresh_skill_catalog(meta['id'])
+            return
+        restored={c['path']:tx['old'][c['path']] for c in tx['changes']
+                  if c['before'] is not None and tx['old'].get(c['path'],{}).get('kind')=='skill'}
+        require(not any('/'+LEGAL_ID+'/' in rel for rel in restored),'Deze oude rollback zou de juridische skill opnieuw native activeren; gebruik setup.')
+        # Reintroduced or changed skill bytes must correspond to a currently enabled,
+        # approved native skill for the exact target. Removed records cannot be resurrected.
+        records=self.records()['skills'] if restored else []; by_name={}
+        for r in records:
+            if r.get('native_name'): by_name.setdefault(r['native_name'],[]).append(r)
+        for rel,v in restored.items():
+            root=ADAPTERS[v['agent']][2]+'/'; require(rel.startswith(root),'Ongeldig rollbackpad')
+            native,_,resource=rel[len(root):].partition('/')
+            eligible=[r for r in by_name.get(native,[]) if r.get('enabled') and r.get('status')=='approved' and r.get('scope')=='native' and not release_only(r) and v['agent'] in supported_targets(r) and v['agent'] in r['agents']]
+            require(eligible,'Rollback zou een verwijderde, uitgeschakelde of niet-toegewezen skill herstellen; gebruik setup')
+            require(any(resource in fs and sha(fs[resource][0])==v.get('hash') for fs in (self.approved_files(r) for r in eligible)), 'Rollback bevat een niet-actueel beoordeelde versie; gebruik setup')
+        reverse={'old':tx['new'],'new':tx['old'],'changes':[dict(path=c['path'],before=c['after'],after=c['before'],before_mode=c['after_mode'],after_mode=c['before_mode']) for c in reversed(tx['changes'])],'missing_core':[]}
+        self.apply(reverse,True)
+    def verify(self, agents):
+        """Read-only deployment comparison; executable probes are not native discovery tests."""
+        result={'status':'incomplete','agents':{},'native_acceptance':'not-tested'}
+        for a in agents:
+            exe, instr, _=ADAPTERS[a]
+            item={'executable':native_executable(a,self.home),'version':None,'managed':'unknown','missing_core':[],'notes':[]}
+            probe=native_probe_executable(a,self.home,item['executable'])
+            if probe:
+                try: item['version']=run([probe,'--version'],10).decode(errors='replace').strip()[:300] or None
+                except (HubError,OSError,subprocess.TimeoutExpired): item['notes'].append('Versiecontrole mislukt')
+            elif item['executable']: item['notes'].append('Bestand gevonden; versie wordt alleen gecontroleerd voor native CLI’s op een bekende installatielocatie')
+            else: item['notes'].append('Native agent ontbreekt; gebruik de officiële installatie als nodig')
+            try:
+                tx=self.plan([a])
+                item['missing_core']=[r for _,r in tx['missing_core']]
+                item['changes_needed']=len(tx['changes'])
+                active=a in load(self.config)['platforms']
+                item['managed']='in-sync' if active and instr in tx['old'] and tx['new']==tx['old'] and not tx['changes'] else 'not-installed-or-out-of-sync' if active else 'disabled'
+                for r in self.records()['skills']:
+                    if is_online(r) and r['status']=='approved' and r.get('enabled') and a in r['agents']:
+                        try: self.approved_files(r)
+                        except (HubError,OSError,ValueError) as e: item['notes'].append(str(e))
+                extra_roots=[ADAPTERS[a][2]]+(['.gemini/skills','.gemini/antigravity-cli/skills','.agents/skills'] if a=='antigravity' else [])
+                for root in extra_roots:
+                    rel=root+'/'+LEGAL_ID+'/SKILL.md'
+                    if safe_path(self.home,rel).is_file() and rel not in tx['old']:
+                        item['notes'].append('Niet-beheerde juridische skill gevonden: '+rel+'; verwijder/deactiveer die registratie handmatig indien gewenst.')
+                if a=='codex' and safe_path(self.home,'.codex/AGENTS.override.md').exists(): item['notes'].append('AGENTS.override.md aanwezig; controleer werkelijke instructieprioriteit')
+            except (HubError,OSError,ValueError,KeyError) as e:
+                item['managed']='blocked'; item['notes'].append(str(e))
+            result['agents'][a]=item
+        if all(x['managed']=='in-sync' and x['version'] and not x['missing_core'] and not x['notes'] for x in result['agents'].values()): result['status']='files-and-cli-ready'
+        return result
+    def setup(self, agents):
+        # Reconcile once, including safe recovery. No runtime uninstall, no model runs.
+        if self.pending.exists(): self.recover()
+        doc=self.records(); raw=load(self.manifest)
+        if doc!=raw: save(self.manifest,doc)
+        self.catalog()
+        tx=self.plan(agents,repair_missing=True)
+        print('Beheerwijzigingen:',len(tx['changes']), '| Niet-beschikbare kernregistraties:',len(tx['missing_core']))
+        self.apply(tx,allow_pending=True)
+        return self.verify(agents)
+    def find(self,query,agent,allowed_ids=None):
+        terms=set(re.findall(r'[\w-]+',query.lower().replace('-',' '))); results=[]
+        for r in self.records()['skills']:
+            if not r.get('enabled') or agent not in r['agents'] or release_only(r) or allowed_ids is not None and (r['id'] not in allowed_ids or r['status']!='approved'): continue
+            if is_online(r) and (r['status']!='approved' or r['scope']=='reference'): continue
+            words=set(re.findall(r'[\w-]+',' '.join([r['id'],r['title'],*r.get('keywords',[])]).lower().replace('-',' ')))
+            score=len(terms&words)+len(terms&set([r['id']]))*3
+            if score:
+                p=None
+                if r['status']=='approved' and r['scope']!='reference':
+                    try: self.approved_files(r)
+                    except HubError:
+                        if is_online(r): continue
+                        raise
+                    p=str(self.cache_folder(r['digest'],r['id'])/'SKILL.md')
+                results.append({'id':r['id'],'status':r['status'],'scope':r['scope'],'path':p,'source':r.get('source') or r.get('repo'),'score':score})
+        return sorted(results,key=lambda r:(-r['score'],r['id']))[:5]
+    def release_check(self,agent):
+        require(agent in ADAPTERS,'Onbekende agent')
+        r=self.entry(self.records(),LEGAL_ID)
+        require(r.get('enabled') and agent in r['agents'],'Releasecontrole niet beschikbaar voor deze agent')
+        self.approved_files(r)
+        return {'status':'review-required','path':str(self.cache_folder(r['digest'],r['id'])/'SKILL.md'),'digest':r['digest'],'instruction':'Lees de originele skill en toepasselijke releasechecklist vóór online publicatie. Dit is geen juridische goedkeuring.'}
+    def online_status(self,r,version,fs=None,digest_verified=False):
+        # The displayed status concerns this version, including a proposed update.
+        digest=version.get('digest')
+        if self.revoked(digest) or digest in r.get('revoked_digests',[]): return 'blocked'
+        if not digest: return 'not-reviewed'
+        try:
+            if fs is None: fs=files_in(self.cache_folder(digest,r['id']))
+            if not digest_verified and tree_hash(fs)!=digest: return 'blocked'
+            metadata={**r,**version}
+            if security_evidence(metadata,fs)['status']=='blocked': return 'blocked'
+            if version['status']!='approved': return 'review-required'
+            reviewed=version.get('review') or {}
+            return 'reviewed' if (reviewed.get('security_policy')==SECURITY_POLICY and
+                                  reviewed.get('mode_hash')==mode_hash(fs)) else 'blocked'
+        except (HubError,OSError,ValueError):
+            return 'blocked'
+    def inventory(self):
+        ledger=load(self.ledger,{})
+        rows=[]
+        for r in self.records()['skills']:
+            c=r.get('candidate',r); downloaded=False; integrity='not-downloaded'; count=0; size=0; security='not-reviewed' if is_online(r) else 'existing-selection'
+            if c.get('digest'):
+                try:
+                    fs=files_in(self.cache_folder(c['digest'],r['id'])); downloaded=True; count=len(fs); size=sum(len(v[0]) for v in fs.values()); integrity='ok' if tree_hash(fs)==c['digest'] else 'damaged'
+                    if is_online(r):
+                        security=self.online_status(r,c,fs,digest_verified=True) if integrity=='ok' else 'blocked'
+                except (HubError,OSError,ValueError):
+                    integrity='missing-or-damaged'
+                    if is_online(r): security='blocked'
+            installed=[]
+            name=r.get('native_name')
+            if name and ID.fullmatch(name):
+                for a,(_,_,root) in ADAPTERS.items():
+                    rel=root+'/'+name+'/SKILL.md'; v=ledger.get(rel)
+                    if v and v.get('agent')==a:
+                        try:
+                            prefix=root+'/'+name+'/'
+                            valid=True
+                            for f,owned in ledger.items():
+                                if owned.get('agent')!=a or not f.startswith(prefix): continue
+                                data=read_file(safe_path(self.home,f)); valid=valid and data is not None and sha(data)==owned.get('hash')
+                        except (HubError,OSError): valid=False
+                        installed.append({'agent':a,'status':'present' if valid else 'drift'})
+            rows.append({'id':r['id'],'title':r['title'],'category':r['category'],'scope':r['scope'],'enabled':r['enabled'],'status':r['status'],'candidate_status':c['status'],'agents':r['agents'],'supported_agents':supported_targets(r),'native_compatibility':{a:'not-tested' for a in ADAPTERS},'downloaded':downloaded,'integrity':integrity,'security':security,'files':count,'bytes':size,'installed':installed,'commit':(c.get('provenance') or {}).get('commit') or (r.get('candidate_source') or {}).get('commit'),'digest':c.get('digest'),'repo':r.get('repo'),'path':r.get('path')})
+        return rows
+    def register_remote(self,name,repo,module,commit,blob,targets=None,*,_checked_tree=None):
+        require(ID.fullmatch(name) and not re.fullmatch('[a-f0-9]{64}',name) and name!=LEGAL_ID,'Ongeldige of gereserveerde skill-ID')
+        targets=platform_targets(list(ADAPTERS) if targets is None else targets)
+        repo='https://github.com/'+repo_name(repo); check_module(module); require(PIN.fullmatch(commit) and PIN.fullmatch(blob),'Exacte commit en blob vereist')
+        doc=self.records()
+        existing=next((x for x in doc['skills'] if x.get('repo')==repo and x.get('path')==module),None)
+        if existing:
+            approved_blob=((existing.get('provenance') or {}).get('security') or {}).get('blob')
+            if approved_blob==blob and self.reuse_reviewed_pin(existing,commit,module):
+                # Idempotent re-selection should not change an existing scope or target list.
+                return {'id':existing['id'],'status':'existing','reviewed':True}
+            raise HubError('Deze repositorymodule staat al in de bibliotheek; gebruik Bronupdates voor een nieuwe versie.')
+        require(not any(x['id']==name for x in doc['skills']),'Skill-ID bestaat al')
+        # Only callers in this process can pass the fresh discovery of this exact commit.
+        discovery=_checked_tree if _checked_tree is not None and _checked_tree.get('commit')==commit and repo_name(_checked_tree.get('repo',''))==repo_name(repo) else discover_repo(repo,commit,module)
+        require(any(x['path']==module and x['blob']==blob for x in discovery['modules']),'Skillpad/blob niet door beveiligde discovery bevestigd')
+        doc['skills'].append({'id':name,'title':name,'category':'custom','scope':'task','agents':targets,'supported_agents':targets,'status':'pending','enabled':True,'online_import':True,'keywords':name.split('-'),'repo':repo,'path':module,'candidate_source':{'commit':commit,'skill_md_git_blob':blob}})
+        save(self.manifest,doc); self.catalog(only=name)
+        # Registration is retained if network/download fails, so the user can retry.
+        try: self.fetch(name,commit,_checked_tree=discovery); return {'id':name,'status':'staged'}
+        except (HubError,OSError,ValueError,subprocess.TimeoutExpired) as e: return {'id':name,'status':'blocked','reason':str(e)}
+    def batch_configure(self,ids,enabled=None,agents=None):
+        doc=self.records(); require(isinstance(ids,list) and 0<len(ids)<=1000 and len(set(ids))==len(ids),'Ongeldige selectie')
+        require(enabled is None or type(enabled) is bool,'Ongeldige activatie')
+        require(agents is None or set(agents)<=set(ADAPTERS),'Ongeldige agents')
+        for name in ids:
+            r=self.entry(doc,name)
+            require(agents is None or set(agents)<=set(supported_targets(r)),'Selectie bevat een skill buiten de gekozen doelplatforms: '+name)
+            if enabled is True: require(not self.revoked(r.get('digest')) and r.get('digest') not in r.get('revoked_digests',[]),'Ingetrokken bronversie: '+name)
+        for name in ids:
+            r=self.entry(doc,name)
+            if enabled is not None: r['enabled']=enabled
+            if agents is not None: r['agents']=agents
+        save(self.manifest,doc); self.catalog(); return {'updated':len(ids)}
+    def doctor(self):
+        out={'python':sys.version.split()[0],'platform':sys.platform,'home':str(self.home),'agents':{},'core':{},'native_integration':'not-tested','git':bool(shutil.which('git')),'node':bool(shutil.which('node')),'rtk':bool(shutil.which('rtk'))}
+        for a,(exe,ins,skills) in ADAPTERS.items():
+            p=native_executable(a,self.home); out['agents'][a]={'executable':p,'version':None,'instructions':str(self.home/ins),'skills':str(self.home/skills)}
+            probe=native_probe_executable(a,self.home,p)
+            if probe:
+                try: out['agents'][a]['version']=run([probe,'--version'],10).decode(errors='replace').strip()[:300]
+                except (HubError,OSError,subprocess.TimeoutExpired): out['agents'][a]['version']='unknown'
+        for r in self.records()['skills']:
+            if r['category']=='core':
+                out['core'][r['id']]=r['status']
+                if r['status']=='approved': self.approved_files(r)
+        return out
+
+def print_plan(tx):
+    for c in tx['changes']: print(('REMOVE' if c['after'] is None else 'CREATE' if c['before'] is None else 'UPDATE'),c['path'])
+    print('Wijzigingen:',len(tx['changes']),'Ontbrekende kernregistraties:',len(tx['missing_core']))
+    for a,s in tx['missing_core']: print('PENDING',a,s)
+
+def main(argv=None):
+    require(sys.version_info >= (3,10),'Python 3.10 of hoger vereist')
+    p=argparse.ArgumentParser(description=__doc__); p.add_argument('--home',help='Geïsoleerde test-home (moet bestaan)'); p.add_argument('--workspace',type=Path,default=ROOT,help='Centrale AgentHub-werkmap (desktop of CLI)'); sub=p.add_subparsers(dest='cmd',required=True)
+    for cmd in ('plan','apply','reset','setup','verify'):
+        q=sub.add_parser(cmd); q.add_argument('--agents',nargs='+',choices=ADAPTERS,default=list(ADAPTERS))
+        if cmd in ('apply','reset'): q.add_argument('--confirm',action='store_true')
+        if cmd=='apply': q.add_argument('--allow-pending',action='store_true')
+    for cmd in ('doctor','list','recover','rollback','menu','sources','prepare-core','prepare-all','folders','inventory'): sub.add_parser(cmd)
+    q=sub.add_parser('release-check'); q.add_argument('--agent',choices=ADAPTERS,required=True)
+    q=sub.add_parser('search-online'); q.add_argument('query',nargs='+'); q.add_argument('--min-stars',type=int,default=MIN_STARS); q.add_argument('--sort',choices=SEARCH_SORTS,default='relevance'); q.add_argument('--days',type=int,default=0); q.add_argument('--license',default=''); q.add_argument('--owner',default=''); q.add_argument('--topic',default=''); q.add_argument('--quick',action='store_true')
+    q=sub.add_parser('discover-repo'); q.add_argument('repo')
+    q=sub.add_parser('register-remote'); q.add_argument('id'); q.add_argument('repo'); q.add_argument('path'); q.add_argument('--commit',required=True); q.add_argument('--blob',required=True); q.add_argument('--agents',nargs='+',choices=ADAPTERS,default=list(ADAPTERS))
+    q=sub.add_parser('find'); q.add_argument('query',nargs='+'); q.add_argument('--agent',choices=ADAPTERS,default='codex')
+    q=sub.add_parser('show'); q.add_argument('id')
+    q=sub.add_parser('restore-pin'); q.add_argument('id')
+    q=sub.add_parser('inspect'); q.add_argument('id')
+    q=sub.add_parser('review'); q.add_argument('id')
+    q=sub.add_parser('fetch'); q.add_argument('id'); q.add_argument('--commit'); q.add_argument('--path')
+    q=sub.add_parser('add'); q.add_argument('id'); q.add_argument('folder'); q.add_argument('--source',required=True)
+    q=sub.add_parser('approve'); q.add_argument('id'); q.add_argument('--digest',required=True); q.add_argument('--license',required=True); q.add_argument('--review',required=True)
+    q=sub.add_parser('set'); q.add_argument('id'); q.add_argument('--scope',choices=SCOPES); q.add_argument('--agents',nargs='*',choices=ADAPTERS); q.add_argument('--enabled',choices=['yes','no']); q.add_argument('--remove',action='store_true'); q.add_argument('--confirm',action='store_true'); q.add_argument('--supported-agents',nargs='+',choices=ADAPTERS)
+    q=sub.add_parser('prepare'); q.add_argument('ids',nargs='+')
+    args=p.parse_args(argv); require(args.workspace.is_dir() and (args.workspace/'manifest.json').is_file() and (args.workspace/'config.json').is_file(),'Geen geldige AgentHub-werkmap'); h=Hub(root=args.workspace,home=args.home)
+    if args.cmd=='menu':
+        while True:
+            print('\nAGENTHUB 3.5 | Centraal beheer\n'+'-'*48)
+            print(' 1  Installeren / bijwerken\n 2  Verifiëren\n 3  Reset vooraf bekijken\n 4  Reset uitvoeren\n 5  Skills bekijken\n 6  Skill instellen\n 7  Lokale skill toevoegen\n 8  Custom instructions\n10  Kernbronnen ophalen\n11  Bronreview\n12  Bron goedkeuren\n13  Skill verwijderen\n14  Herstel\n 0  Afsluiten')
+            try: opt=input('Keuze: ').strip()
+            except EOFError: return 0
+            if opt=='0': return 0
+            commands={'1':['setup'],'2':['verify'],'3':['reset'],'4':['reset','--confirm'],'5':['list']}
+            if opt in ('1','2','3','4'):
+                print('Kies agents: 1 Codex | 2 Claude Code | 3 Antigravity | Enter alle drie')
+                raw=input('Selectie (bijv. 1 2): ').split()
+                if raw and not all(x in ('1','2','3') for x in raw): print('Ongeldige selectie.'); continue
+                if raw: commands[opt]+=['--agents',*dict.fromkeys(list(ADAPTERS)[int(x)-1] for x in raw)]
+            if opt=='6':
+                name=input('Skill-ID: ').strip(); scope=input('Scope (native/task/reference, leeg=behouden): ').strip(); enabled=input('Actief (yes/no, leeg=behouden): ').strip(); raw=input('Agents (codex claude antigravity, leeg=behouden): ').strip(); commands[opt]=['set',name]+(['--scope',scope] if scope else [])+(['--enabled',enabled] if enabled else [])+(['--agents',*raw.split()] if raw else [])
+            if opt=='7': commands[opt]=['add',input('Skill-ID: ').strip(),input('Map met SKILL.md: ').strip(),'--source',input('Herkomst: ').strip()]
+            if opt=='8': print('Bewerk met je teksteditor:',h.root/'instructions'); continue
+            if opt=='10':
+                if input('Ophalen van geselecteerde kernbronnen (geen uitvoering). Typ FETCH: ')!='FETCH': continue
+                commands[opt]=['prepare-core']
+            if opt=='11': commands[opt]=['review',input('Skill-ID: ').strip()]
+            if opt=='12':
+                name=input('Skill-ID: ').strip(); digest=input('Exacte digest na review: ').strip(); lic=input('Geverifieerde licentie/rechten: ').strip(); evidence=input('Reviewbewijs (resources, scripts, beveiliging, compatibiliteit): ').strip(); commands[opt]=['approve',name,'--digest',digest,'--license',lic,'--review',evidence]
+            if opt=='13':
+                name=input('Skill-ID: ').strip()
+                if input('Verwijder registratie; broncache blijft. Typ REMOVE: ')!='REMOVE': continue
+                commands[opt]=['set',name,'--remove','--confirm']
+            if opt=='14':
+                choice=input('Herstel onderbroken transactie (recover) of laatste beheerwijziging (rollback): ').strip()
+                if choice not in ('recover','rollback'): continue
+                if input('Typ HERSTEL na controle: ')!='HERSTEL': continue
+                commands[opt]=[choice]
+            if opt in commands:
+                if opt=='4':
+                    try: main((['--home',args.home] if args.home else [])+[x for x in commands[opt] if x!='--confirm'])
+                    except (HubError,OSError,ValueError,KeyError,subprocess.TimeoutExpired) as e: print('AGENTHUB:',e); continue
+                    if input('Reset alleen bovenstaande AgentHub-bestanden. Typ RESET: ')!='RESET': continue
+                try: main((['--home',args.home] if args.home else [])+commands[opt])
+                except SystemExit: pass
+                except (HubError,OSError,ValueError,KeyError,subprocess.TimeoutExpired) as e: print('AGENTHUB:',e)
+    with h.lock():
+        if args.cmd=='doctor': print(json.dumps(h.doctor(),ensure_ascii=False,indent=2))
+        elif args.cmd=='list':
+            for r in h.records()['skills']: print(f"{r['id']:42} {r['status']:9} {r['scope']:9} {'on' if r.get('enabled') else 'off'} {','.join(r['agents'])}")
+        elif args.cmd=='prepare-core': h.prepare_core()
+        elif args.cmd=='prepare-all': h.prepare_all()
+        elif args.cmd=='prepare': h.prepare_core(args.ids)
+        elif args.cmd=='release-check': print(json.dumps(h.release_check(args.agent),ensure_ascii=False,indent=2))
+        elif args.cmd=='inventory': print(json.dumps(h.inventory(),ensure_ascii=False,indent=2))
+        elif args.cmd=='search-online': print(json.dumps(search_repos(' '.join(args.query),{'min_stars':args.min_stars,'sort':args.sort,'days':args.days,'license':args.license,'owner':args.owner,'topic':args.topic,'deep':not args.quick}),ensure_ascii=False,indent=2))
+        elif args.cmd=='discover-repo': print(json.dumps(discover_repo(args.repo),ensure_ascii=False,indent=2))
+        elif args.cmd=='register-remote': print(json.dumps(h.register_remote(args.id,args.repo,args.path,args.commit,args.blob,args.agents),ensure_ascii=False,indent=2))
+        elif args.cmd=='folders': print(json.dumps(h.catalog(),ensure_ascii=False,indent=2))
+        elif args.cmd=='review': print(json.dumps(h.review_inventory(args.id),ensure_ascii=False,indent=2))
+        elif args.cmd=='sources': print(json.dumps(h.records()['source_references'],ensure_ascii=False,indent=2))
+        elif args.cmd=='find':
+            print(json.dumps(h.find(' '.join(args.query),args.agent),ensure_ascii=False,indent=2))
+        elif args.cmd=='show':
+            r=h.entry(h.records(),args.id); h.approved_files(r); print(h.cache_folder(r['digest'],r['id'])/'SKILL.md')
+        elif args.cmd=='inspect':
+            r=h.entry(h.records(),args.id); print(json.dumps(r,ensure_ascii=False,indent=2)); candidate=r.get('candidate',r); print('Bibliotheek:',h.cache_folder(candidate['digest'],r['id']) if candidate.get('digest') else 'niet opgehaald')
+        elif args.cmd=='restore-pin': h.restore_pin(args.id)
+        elif args.cmd=='fetch': h.fetch(args.id,args.commit,args.path)
+        elif args.cmd=='add': h.import_local(args.id,args.folder,args.source)
+        elif args.cmd=='approve': h.approve(args.id,args.digest,args.license,args.review)
+        elif args.cmd=='set':
+            require(not args.remove or args.confirm,'Verwijderen vereist --confirm'); h.configure(args.id,args.scope,args.agents,None if args.enabled is None else args.enabled=='yes',args.remove,args.supported_agents)
+        elif args.cmd=='setup': print(json.dumps(h.setup(args.agents),ensure_ascii=False,indent=2))
+        elif args.cmd=='verify':
+            report=h.verify(args.agents); print(json.dumps(report,ensure_ascii=False,indent=2)); return 0 if report['status']=='files-and-cli-ready' else 2
+        elif args.cmd in ('plan','apply','reset'):
+            if args.cmd=='reset' and args.confirm and h.pending.exists(): h.recover()
+            tx=h.plan(args.agents,args.cmd=='reset'); print_plan(tx)
+            if args.cmd!='plan' and args.confirm:
+                h.apply(tx,args.cmd=='reset' or args.allow_pending)
+                if args.cmd=='reset':
+                    require(not any(v['agent'] in args.agents for v in load(h.ledger,{}).values()),'Resetcontrole mislukt')
+                    print('Reset geverifieerd: geen AgentHub-registraties voor geselecteerde agents. Runtime en overige configuratie behouden.')
+            elif args.cmd!='plan': print('Alleen preview; gebruik --confirm na controle.')
+        elif args.cmd=='recover': h.recover(); print('Herstel uitgevoerd.')
+        elif args.cmd=='rollback': h.rollback(); print('Laatste beheertransactie omgekeerd.')
+    return 0
+
+if __name__=='__main__':
+    sys.modules.setdefault('install', sys.modules[__name__])
+    try: sys.exit(main(['menu'] if len(sys.argv)==1 else None))
+    except (HubError,OSError,ValueError,KeyError,subprocess.TimeoutExpired) as e: print('AGENTHUB:',e,file=sys.stderr); sys.exit(1)

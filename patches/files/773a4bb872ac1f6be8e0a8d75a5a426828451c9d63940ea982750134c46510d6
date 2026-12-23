@@ -1,0 +1,308 @@
+"""Read-only, bounded token accounting from local agent JSONL. No prompt text leaves here."""
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import json
+import os
+import re
+import stat
+
+from types import SimpleNamespace
+
+import app_homes
+import install as core
+
+SOURCES = {'codex': ('.codex/sessions', '.codex/archived_sessions'),
+           'claude': ('.claude/projects',), 'antigravity': (),
+           # Muse Code: XDG_DATA_HOME or MUSE_SESSIONS_DIR may move it (app_homes).
+           'muse': ('.local/share/muse/sessions',)}
+MUSE = {'input': 'input_tokens', 'output': 'output_tokens', 'cache_read': 'cached_tokens', 'reasoning': 'reasoning_tokens'}
+FIELDS = ('input', 'output', 'cache_read', 'cache_write', 'reasoning', 'total')
+CODEX = dict(zip(FIELDS, ('input_tokens', 'output_tokens', 'cached_input_tokens',
+                         'cache_write_input_tokens', 'reasoning_output_tokens', 'total_tokens')))
+MAX_FILES = 400
+MAX_NODES = 12000
+MAX_FILE = 64 * 1024 * 1024
+MAX_BYTES = 192 * 1024 * 1024
+USAGE_MARK = b'"usage"'
+MAX_LINE = 1024 * 1024
+
+
+def file_list(h, roots, flags):
+    """(mtime, path, size, base) of the logs, in the folders the app itself writes to."""
+    out = []
+    stack = []
+    for rel in roots:
+        try:
+            base, rest = app_homes.locate(h, rel)
+            path = core.safe_path(base, rest) if rest else base
+            if path.is_dir():
+                stack.append((path, 0, base))
+            elif path.exists():
+                flags.add('unreadable')
+        except (core.HubError, OSError):
+            flags.add('unreadable')
+    seen = 0
+    while stack:
+        folder, depth, base = stack.pop()
+        try:
+            if folder != base:
+                core.safe_path(base, folder.relative_to(base).as_posix())
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    seen += 1
+                    if seen > MAX_NODES:
+                        flags.add('scan_limit')
+                        return out
+                    if entry.is_symlink() or getattr(Path(entry.path), 'is_junction', lambda: False)():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if depth < 6:
+                            stack.append((Path(entry.path), depth + 1, base))
+                        else:
+                            flags.add('scan_limit')
+                    elif entry.name.endswith('.jsonl') and entry.is_file(follow_symlinks=False):
+                        info = entry.stat(follow_symlinks=False)
+                        out.append((info.st_mtime_ns, Path(entry.path), info.st_size, base))
+        except (core.HubError, OSError):
+            flags.add('unreadable')
+    return out
+
+
+def objects(files, flags, since_ns=0):
+    """Rows from the newest files first. A file last changed before since_ns cannot hold rows of the period
+    and costs nothing of the read budget."""
+    budget = MAX_BYTES
+    files = [f for f in files if f[0] >= since_ns]
+    if len(files) > MAX_FILES:
+        flags.add('scan_limit')
+    for _, path, size, base in sorted(files, key=lambda f: (f[0], str(f[1])), reverse=True)[:MAX_FILES]:
+        if size > MAX_FILE or size > budget:
+            flags.add('scan_limit')
+            continue
+        try:
+            core.safe_path(base, path.relative_to(base).as_posix())
+            fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
+            with os.fdopen(fd, 'rb') as file:
+                info = os.fstat(file.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    flags.add('unreadable')
+                    continue
+                if info.st_size > min(MAX_FILE, budget):
+                    flags.add('scan_limit')
+                    continue
+                remaining = info.st_size
+                overflow = False
+                # A line over the limit is skipped; it only makes the count partial when it holds token usage
+                # (a screenshot in a conversation does not).
+                counted, tail = False, b''
+                while remaining:
+                    line = file.readline(min(MAX_LINE + 1, remaining))
+                    if not line:
+                        break
+                    remaining -= len(line)
+                    budget -= len(line)
+                    if len(line) > MAX_LINE or overflow:
+                        if not overflow:
+                            counted, tail = False, b''
+                        counted = counted or USAGE_MARK in tail + line
+                        tail = line[-len(USAGE_MARK):]
+                        overflow = not line.endswith(b'\n')
+                        if counted and not overflow:
+                            flags.add('oversize_line')
+                        continue
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except (ValueError, RecursionError):
+                        flags.add('invalid_rows')
+                        continue
+                    if isinstance(obj, dict):
+                        yield path, obj
+                if overflow and counted:
+                    flags.add('oversize_line')
+        except (core.HubError, OSError):
+            flags.add('unreadable')
+
+
+def obj(value):
+    return value if isinstance(value, dict) else {}
+
+
+def clean_model(value):
+    return value if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9._:/-]{1,100}', value) else 'Onbekend model'
+
+
+def tokens(raw, names):
+    return {key: raw[field] for key, field in names.items()
+            if type(raw.get(field)) is int and 0 <= raw[field] <= 10**13}
+
+
+def day_of(value):
+    if not isinstance(value, str) or len(value) > 40:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        return dt.astimezone().date() if dt.tzinfo else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def codex_events(rows, flags):
+    previous, models, sessions = {}, {}, {}
+    for path, row in rows:
+        kind, payload = row.get('type'), obj(row.get('payload'))
+        if kind == 'session_meta':
+            sid = payload.get('id')
+            if isinstance(sid, str) and 1 <= len(sid) <= 128:
+                sessions[path] = sid
+        if kind == 'turn_context':
+            models[path] = clean_model(payload.get('model'))
+        if kind != 'event_msg' or payload.get('type') != 'token_count':
+            continue
+        info = obj(payload.get('info'))
+        count = tokens(obj(info.get('total_token_usage')), CODEX)
+        if 'input' not in count or 'output' not in count:
+            continue
+        old = previous.get(path)
+        if old is not None and all(count.get(k) == old.get(k) for k in ('input', 'output', 'total')):
+            continue  # Rate-limit-only event repeats the latest usage.
+        previous[path] = count
+        last = tokens(obj(info.get('last_token_usage')), CODEX)
+        if old is not None and all(count[k] >= old[k] for k in count.keys() & old.keys()):
+            delta = {k: v - old[k] for k, v in count.items() if k in old}
+        elif 'input' in last and 'output' in last:
+            delta = last  # Don't bill past history from a newly forked/resumed log.
+        else:
+            flags.add('unknown_baseline')
+            continue
+        delta.setdefault('total', delta['input'] + delta['output'])
+        if delta['total']:
+            session = sessions.get(path, path)
+            key = (session, tuple(sorted(count.items())))
+            yield key, session, row.get('timestamp'), models.get(path, 'Onbekend model'), delta
+
+
+def claude_events(rows, flags):
+    for path, row in rows:
+        message = obj(row.get('message'))
+        usage = tokens(obj(message.get('usage')), {'input': 'input_tokens', 'output': 'output_tokens',
+                       'cache_read': 'cache_read_input_tokens', 'cache_write': 'cache_creation_input_tokens'})
+        if row.get('type') != 'assistant' or 'input' not in usage or 'output' not in usage:
+            continue
+        # Claude's uncached input is reported separately from reads and writes.
+        if not {'cache_read', 'cache_write'} <= usage.keys():
+            flags.add('missing_fields')
+        usage['input'] += usage.get('cache_read', 0) + usage.get('cache_write', 0)
+        usage['total'] = usage['input'] + usage['output']
+        mid = message.get('id')
+        if not isinstance(mid, str) or not (1 <= len(mid) <= 128):
+            flags.add('missing_message_id')
+            continue
+        sid = row.get('sessionId')
+        session = sid if isinstance(sid, str) and 1 <= len(sid) <= 128 else path
+        yield mid, session, row.get('timestamp'), clean_model(message.get('model')), usage
+
+
+def _muse_records(row):
+    """The record itself, or the records a retained frame holds (as JSON text)."""
+    if 'retained_frame' not in row:
+        yield row
+        return
+    children = row.get('children')
+    for child in children if isinstance(children, list) else ():
+        text = obj(child).get('record_json')
+        if isinstance(text, str) and len(text) <= MAX_LINE:
+            try:
+                inner = json.loads(text)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(inner, dict):
+                yield inner
+
+
+def muse_events(rows, flags):
+    """One event per finished model call. goal_usage_attribution repeats the same tokens for
+    goal accounting and is skipped; the record id makes a call count once, also after a resume."""
+    for path, row in rows:
+        for record in _muse_records(row):
+            event = obj(obj(record.get('payload')).get('event'))
+            if record.get('payload_type') != 'runtime.session' or event.get('kind') != 'model_completed':
+                continue
+            usage = tokens(obj(event.get('usage')), MUSE)
+            if 'input' not in usage or 'output' not in usage:
+                flags.add('missing_fields')
+                continue
+            usage['total'] = usage['input'] + usage['output']
+            rid, when = record.get('id'), record.get('recorded_at')
+            if not isinstance(rid, str) or not (1 <= len(rid) <= 128):
+                flags.add('missing_message_id')
+                continue
+            if type(when) is not int or not 0 < when < 10**17:
+                flags.add('invalid_rows')
+                continue
+            if not usage['total']:
+                continue
+            sid = obj(record.get('stream')).get('id')
+            session = sid if isinstance(sid, str) and 1 <= len(sid) <= 128 else path
+            stamp = datetime.fromtimestamp(when / 10**6, timezone.utc).isoformat()
+            yield rid, session, stamp, 'Onbekend model', usage
+
+
+EVENTS = {'codex': codex_events, 'claude': claude_events, 'muse': muse_events}
+
+
+def report(home, days=30, today=None, env=None):
+    """Tokens per day, app and model. env: the app settings to use; None takes them from this process."""
+    h = SimpleNamespace(home=home, env=env)
+    core.require(type(days) is int and days in (7, 30, 90), 'Kies een periode van 7, 30 of 90 dagen.')
+    today = today or datetime.now().astimezone().date()
+    start = today - timedelta(days=days - 1)
+    daily, models, sources = {}, [], {}
+    for agent, roots in SOURCES.items():
+        flags = set()
+        files = file_list(h, roots, flags)
+        iterator = EVENTS.get(agent, claude_events)
+        events = {}
+        # A day of margin for time zones: a file changed before then holds nothing of the period.
+        since = datetime.combine(start - timedelta(days=1), datetime.min.time()).timestamp() * 1e9
+        for key, session, stamp, model, values in iterator(objects(files, flags, since), flags):
+            day = day_of(stamp)
+            if day is None:
+                flags.add('invalid_rows')
+                continue
+            # Assign repeated snapshots to their first observed day, with the most complete counters.
+            date = day.isoformat()
+            if key not in events:
+                events[key] = (session, date, model, values)
+            else:
+                prev_session, prev_date, prev_model, prev_values = events[key]
+                if values['output'] < prev_values['output']:
+                    values = prev_values
+                events[key] = (prev_session, min(prev_date, date),
+                               model if prev_model == 'Onbekend model' else prev_model, values)
+        by_model, sum_fields, sessions = {}, Counter(), set()
+        first, final = start.isoformat(), today.isoformat()
+        count = 0
+        for session, date, model, values in events.values():
+            if not first <= date <= final:
+                continue
+            count += 1
+            daily.setdefault((date, agent), Counter()).update(values)
+            by_model.setdefault(model, Counter()).update(values)
+            sum_fields.update(values)
+            sessions.add(session)
+        top = sorted(by_model.items(), key=lambda item: (-item[1]['total'], item[0]))
+        if len(top) > 50:
+            rest = Counter()
+            for _, value in top[49:]:
+                rest.update(value)
+            top = top[:49] + [('Overige modellen', rest)]
+        models.extend({'agent': agent, 'model': model, 'tokens': values} for model, values in top)
+        sources[agent] = {'status': 'unsupported' if not roots else 'partial' if flags else 'measured' if count else 'empty' if files else 'missing',
+                          'files': len(files), 'sessions': len(sessions), 'records': count, 'tokens': sum_fields, 'warnings': sorted(flags)}
+    return {'days': days, 'from': start.isoformat(), 'to': today.isoformat(),
+            'checked_at': datetime.now(timezone.utc).isoformat(timespec='seconds'), 'sources': sources,
+            'daily': [{'date': day, 'agent': agent, 'tokens': values}
+                      for (day, agent), values in sorted(daily.items())], 'models': models}

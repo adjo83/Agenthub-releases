@@ -1,0 +1,110 @@
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import install as core
+import app_homes
+
+
+class Hub:
+    def __init__(self, home, env):
+        self.home, self.env = home, env
+
+
+class AppHomesTests(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup)
+        self.base = Path(t.name).resolve()
+        self.home = self.base / 'home'; self.home.mkdir()
+
+    def hub(self, **env):
+        return Hub(self.home, env)
+
+    def test_without_settings_every_app_uses_the_home_folder(self):
+        h = self.hub()
+        self.assertEqual(app_homes.path(h, '.claude/CLAUDE.md'), self.home / '.claude/CLAUDE.md')
+        self.assertEqual(app_homes.path(h, '.codex/AGENTS.md'), self.home / '.codex/AGENTS.md')
+        self.assertEqual(app_homes.path(h, '.local/share/muse/sessions'), self.home / '.local/share/muse/sessions')
+        self.assertEqual(app_homes.moved(h), {})
+
+    def test_each_setting_moves_only_its_own_app(self):
+        other = self.base / 'elders'
+        h = self.hub(CLAUDE_CONFIG_DIR=str(other / 'claude'), CODEX_HOME=str(other / 'codex'),
+                     GROK_HOME=str(other / 'grok'), XDG_CONFIG_HOME=str(other / 'cfg'))
+        self.assertEqual(app_homes.path(h, '.claude/CLAUDE.md'), other / 'claude/CLAUDE.md')
+        self.assertEqual(app_homes.path(h, '.codex/sessions'), other / 'codex/sessions')
+        self.assertEqual(app_homes.path(h, '.grok/rules/agenthub.md'), other / 'grok/rules/agenthub.md')
+        self.assertEqual(app_homes.path(h, '.config/muse/AGENTS.md'), other / 'cfg/muse/AGENTS.md')
+        self.assertEqual(app_homes.path(h, '.gemini/config/rules/agenthub.md'), self.home / '.gemini/config/rules/agenthub.md')
+        self.assertEqual(app_homes.path(h, '.junie/AGENTS.md'), self.home / '.junie/AGENTS.md')
+        self.assertEqual(app_homes.path(h, '.agents/skills'), self.home / '.agents/skills')
+        self.assertEqual(app_homes.locate(h, '.claude'), (other / 'claude', None))
+        self.assertEqual(app_homes.moved(h)['.claude'], str(other / 'claude'))
+
+    def test_a_setting_equal_to_the_default_folder_is_the_default(self):
+        h = self.hub(CLAUDE_CONFIG_DIR=str(self.home / '.claude') + os.sep)
+        self.assertEqual(app_homes.locate(h, '.claude/CLAUDE.md'), (self.home, '.claude/CLAUDE.md'))
+        self.assertEqual(app_homes.moved(h), {})
+
+    def test_an_empty_setting_is_ignored(self):
+        h = self.hub(CODEX_HOME='')
+        self.assertEqual(app_homes.path(h, '.codex/AGENTS.md'), self.home / '.codex/AGENTS.md')
+
+    def test_a_relative_setting_is_refused(self):
+        with self.assertRaises(core.HubError):
+            app_homes.path(self.hub(CODEX_HOME='codex'), '.codex/AGENTS.md')
+
+    def test_muse_sessions_follow_their_own_setting_or_the_data_folder(self):
+        data = self.base / 'data'
+        h = self.hub(XDG_DATA_HOME=str(data))
+        self.assertEqual(app_homes.path(h, '.local/share/muse/sessions'), data / 'muse/sessions')
+        h = self.hub(XDG_DATA_HOME=str(data), MUSE_SESSIONS_DIR=str(self.base / 'm' / 'sessions'))
+        self.assertEqual(app_homes.path(h, '.local/share/muse/sessions'), self.base / 'm/sessions')
+        with self.assertRaises(core.HubError):
+            app_homes.path(self.hub(MUSE_SESSIONS_DIR=str(self.base / 'm')), '.local/share/muse/sessions')
+
+    @unittest.skipUnless(hasattr(os, 'symlink'), 'no symlinks')
+    def test_a_setting_through_a_link_is_refused(self):
+        real = self.base / 'real'; real.mkdir()
+        link = self.base / 'link'
+        try:
+            link.symlink_to(real, target_is_directory=True)
+        except OSError:
+            if os.name != 'nt':
+                self.skipTest('cannot create symlinks here')
+            import subprocess  # A junction needs no extra rights on Windows.
+            subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(real)], check=True, capture_output=True)
+        with self.assertRaises(core.HubError):
+            app_homes.path(self.hub(CLAUDE_CONFIG_DIR=str(link)), '.claude/CLAUDE.md')
+
+    def test_a_setting_that_reaches_the_default_folder_through_a_link_is_the_default(self):
+        (self.home / '.claude').mkdir()
+        link = self.base / 'via'
+        import subprocess
+        try:
+            link.symlink_to(self.home / '.claude', target_is_directory=True)
+        except OSError:
+            if os.name != 'nt':
+                self.skipTest('cannot create links here')
+            subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(self.home / '.claude')], check=True, capture_output=True)
+        h = self.hub(CLAUDE_CONFIG_DIR=str(link))
+        self.assertEqual(app_homes.locate(h, '.claude/CLAUDE.md'), (self.home, '.claude/CLAUDE.md'))
+
+    def test_a_setting_that_points_at_or_above_the_home_folder_is_refused(self):
+        for value in (self.home, self.base, Path(self.home.anchor)):
+            with self.subTest(value=value), self.assertRaises(core.HubError):
+                app_homes.path(self.hub(CLAUDE_CONFIG_DIR=str(value)), '.claude/CLAUDE.md')
+
+    def test_settings_count_only_for_the_real_home_folder(self):
+        class Plain:
+            home = self.home
+        os.environ['CLAUDE_CONFIG_DIR_TEST_GUARD'] = '1'
+        self.addCleanup(os.environ.pop, 'CLAUDE_CONFIG_DIR_TEST_GUARD', None)
+        self.assertEqual(dict(app_homes.env(Plain())), {})
+
+
+if __name__ == '__main__':
+    unittest.main()

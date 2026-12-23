@@ -1,0 +1,149 @@
+import json, os, shutil, tempfile, unittest, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import install as i
+from catalog_fixture import make_workspace
+
+class HubTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(); base=Path(self.tmp.name)
+        self.root=make_workspace(base/'hub'); self.home=base/'home'; self.home.mkdir()
+        self.h=i.Hub(self.root,self.home); self.legal=self.h.entry(self.h.records(),'nl-eu-legal-compliance')
+    def tearDown(self): self.tmp.cleanup()
+    def apply(self,agents=None,reset=False): self.h.apply(self.h.plan(agents or list(i.ADAPTERS),reset),True)
+    def fixture(self,name='local-test',body='test instructions'):
+        f=Path(self.tmp.name)/('fixture-'+str(len(list(Path(self.tmp.name).glob('fixture-*'))))); f.mkdir()
+        (f/'SKILL.md').write_text(f'---\nname: {name}\ndescription: Tests local behavior\n---\n{body}\n'); (f/'references').mkdir(); (f/'references/details.md').write_text('resource'); return f
+    def add(self,id='local-test',folder=None):
+        self.h.import_local(id,folder or self.fixture(id),'synthetic fixture'); r=self.h.entry(self.h.records(),id); d=r.get('candidate',r)['digest']; self.h.approve(id,d,'test-only','Reviewed synthetic fixture'); return d
+    def native(self,id='local-test',agents=None): self.add(id); self.h.configure(id,'native',agents or list(i.ADAPTERS))
+    def test_01_package_integrity(self): self.assertEqual(len(self.h.approved_files(self.legal)),51)
+    def test_02_plan_no_agent_writes(self): self.assertEqual(list(self.home.iterdir()),[]); self.assertEqual(len(self.h.plan(list(i.ADAPTERS))['missing_core']),18); self.assertEqual(list(self.home.iterdir()),[])
+    def test_03_default_blocks_incomplete(self):
+        with self.assertRaises(i.HubError): self.h.apply(self.h.plan(list(i.ADAPTERS)))
+        self.assertEqual(list(self.home.iterdir()),[])
+    def test_04_install_all(self):
+        self.apply()
+        for a,(_,ins,skills) in i.ADAPTERS.items():
+            self.assertTrue((self.home/ins).is_file()); self.assertFalse((self.home/skills/'nl-eu-legal-compliance/SKILL.md').exists()); self.assertTrue(Path(self.h.release_check(a)['path']).is_file())
+    def test_05_independent_agent(self):
+        self.apply(['claude']); self.assertTrue((self.home/'.claude/CLAUDE.md').exists()); self.assertFalse((self.home/'.codex').exists()); self.assertFalse((self.home/'.gemini').exists())
+    def test_06_idempotence(self): self.apply(); self.assertEqual(self.h.plan(list(i.ADAPTERS))['changes'],[])
+    def test_07_preserve_existing(self):
+        for p in ('.codex/config.toml','.codex/auth.json','.claude/settings.json','.gemini/antigravity-cli/settings.json','.claude/projects/example/memory.md'):
+            i.atomic(self.home/p,b'fixture-secret-not-real')
+        i.atomic(self.home/'.codex/AGENTS.md',b'user instruction'); self.apply(); self.apply(reset=True)
+        self.assertEqual((self.home/'.codex/AGENTS.md').read_bytes(),b'user instruction'); self.assertEqual((self.home/'.codex/auth.json').read_bytes(),b'fixture-secret-not-real'); self.assertEqual((self.home/'.gemini/antigravity-cli/settings.json').read_bytes(),b'fixture-secret-not-real')
+    def test_08_custom_instruction_update(self):
+        self.apply(['codex']); (self.root/'instructions/common.md').write_text('New common rule'); (self.root/'instructions/codex.md').write_text('Codex-only rule'); self.apply(['codex']); data=(self.home/'.codex/AGENTS.md').read_text(); self.assertIn('New common rule',data); self.assertIn('Codex-only rule',data); self.assertEqual(data.count('AGENTHUB:BEGIN'),1)
+    def test_09_preserve_outside_block(self):
+        self.apply(['codex']); p=self.home/'.codex/AGENTS.md'; p.write_bytes(b'custom addition\n'+p.read_bytes()); self.apply(['codex'],True); self.assertEqual(p.read_bytes(),b'custom addition\n')
+    def test_10_existing_skill_conflict(self):
+        self.native(); i.atomic(self.home/'.agents/skills/local-test/SKILL.md',b'other');
+        with self.assertRaises(i.HubError): self.h.plan(['codex'])
+    def test_11_modified_owned_file_conflict(self):
+        self.native(); self.apply(['codex']); p=self.home/'.agents/skills/local-test/SKILL.md'; p.write_text('external change');
+        with self.assertRaises(i.HubError): self.h.plan(['codex'],True)
+    def test_12_library_tampering(self):
+        digest=self.add(); p=self.h.cache_folder(digest,'local-test')/'SKILL.md'; p.write_bytes(p.read_bytes()+b'\nmodified');
+        with self.assertRaises(i.HubError): self.h.plan(['codex'])
+    def test_13_staged_not_active(self):
+        self.h.import_local('local-test',self.fixture(),'synthetic'); self.h.configure('local-test','native'); self.apply(['codex']); self.assertFalse((self.home/'.agents/skills/local-test').exists())
+    def test_14_add_assign_disable_remove(self):
+        self.native(agents=['codex','antigravity']); self.apply(); self.assertTrue((self.home/'.agents/skills/local-test/SKILL.md').is_file()); self.assertFalse((self.home/'.claude/skills/local-test').exists()); self.assertTrue((self.home/'.gemini/config/skills/local-test/SKILL.md').is_file()); self.h.configure('local-test',enabled=False); self.apply(); self.assertFalse((self.home/'.agents/skills/local-test').exists()); self.h.configure('local-test',remove=True); self.assertFalse(any(x['id']=='local-test' for x in self.h.records()['skills']))
+    def test_15_task_discovery(self):
+        self.add(); self.apply(['codex']); self.assertFalse((self.home/'.agents/skills/local-test').exists()); self.assertTrue(any(x['id']=='local-test' and x['path'] for x in self.h.find('local test','codex'))); self.assertEqual(self.h.find('zzzzxyz','codex'),[])
+    def test_16_rollback(self):
+        self.apply(['codex']); self.h.rollback(); self.assertFalse((self.home/'.codex/AGENTS.md').exists()); self.assertFalse((self.home/'.agents/skills/nl-eu-legal-compliance').exists()); self.assertEqual(i.load(self.h.ledger),{})
+    def test_17_interrupted_apply_recover(self):
+        tx=self.h.plan(['codex']); i.save(self.h.pending,tx); c=tx['changes'][0]; i.atomic(self.home/c['path'],i.dec(c['after']),c['after_mode']); self.h.recover(); self.assertFalse((self.home/c['path']).exists()); self.assertFalse(self.h.pending.exists())
+    def test_18_failure_rollback(self):
+        self.native(); tx=self.h.plan(['codex']); original=i.atomic; tree=i.write_tree; failed=False
+        def fail_once(p,data,perm=0o600):
+            nonlocal failed
+            if not failed and p.parts[-2:]==('references','details.md') and self.h.home in p.parents: failed=True; raise OSError('synthetic write failure')
+            return original(p,data,perm)
+        def fail_tree(base,files,sync=False):
+            nonlocal failed
+            if not failed and 'references/details.md' in files and self.h.home in base.parents: failed=True; raise OSError('synthetic write failure')
+            return tree(base,files,sync)
+        # A new skill folder is built with write_tree, an existing one changed with atomic.
+        with patch.object(i,'atomic',fail_once), patch.object(i,'write_tree',fail_tree):
+            with self.assertRaises(OSError): self.h.apply(tx,True)
+        self.assertEqual(i.load(self.h.ledger),{}); self.assertFalse(self.h.pending.exists()); self.assertFalse((self.home/'.agents/skills/nl-eu-legal-compliance/SKILL.md').exists())
+    def test_19_path_traversal(self):
+        for path in ('../etc/passwd','x/../y','C:/Windows','a\\b','/etc/passwd','foo/CON','foo/..','foo/a:stream'):
+            with self.assertRaises(i.HubError): i.safe_relative(path)
+    @unittest.skipIf(os.name=='nt','symlink privileges vary on Windows')
+    def test_20_symlink_conflict(self):
+        self.native(); (self.home/'.agents').symlink_to(self.root,target_is_directory=True)
+        with self.assertRaises(i.HubError): self.h.plan(['codex'])
+    def test_21_duplicate_native_name(self):
+        self.native(); self.add('second-id',self.fixture('local-test')); self.h.configure('second-id','native');
+        with self.assertRaises(i.HubError): self.h.plan(['codex'])
+    def test_22_update_preserves_ref_until_approved(self):
+        old=self.add(); self.h.import_local('local-test',self.fixture(body='changed'),'update fixture'); r=self.h.entry(self.h.records(),'local-test'); self.assertEqual(r['digest'],old); self.assertNotEqual(r['candidate']['digest'],old); new=r['candidate']['digest']; self.h.approve('local-test',new,'test','Reviewed fixture update'); self.assertEqual(self.h.entry(self.h.records(),'local-test')['digest'],new); self.h.restore_pin('local-test'); self.assertEqual(self.h.entry(self.h.records(),'local-test')['digest'],old)
+    def test_23_failed_fetch_does_not_change_manifest(self):
+        original=self.h.manifest.read_bytes();
+        with patch.object(i,'run',side_effect=i.HubError('synthetic failed download')):
+            with self.assertRaises(i.HubError): self.h.fetch('frontend-design','a'*40)
+        self.assertEqual(self.h.manifest.read_bytes(),original)
+    def test_24_missing_resource(self):
+        p=self.fixture(); (p/'SKILL.md').unlink();
+        with self.assertRaises(i.HubError): self.h.import_local('missing',p,'fixture')
+    def test_25_reset_selected_agent_only(self):
+        self.apply(); self.apply(['claude'],True); self.assertFalse((self.home/'.claude/CLAUDE.md').exists()); self.assertTrue((self.home/'.codex/AGENTS.md').exists()); self.assertTrue((self.home/'.gemini/config/rules/agenthub.md').exists())
+    def test_26_reject_unreviewed_pin(self):
+        self.h.import_local('local-test',self.fixture(),'fixture');
+        with self.assertRaises(i.HubError): self.h.approve('local-test','0'*64,'MIT','Reviewed fixture')
+    def test_27_reject_malicious_journal(self):
+        tx=self.h.plan(['codex']); c=tx['changes'][0]; old=c['path']; c['path']='.codex/auth.json'; tx['new'][c['path']]=tx['new'].pop(old)
+        with self.assertRaises(i.HubError): self.h.apply(tx,True)
+    def test_28_lock_conflict(self):
+        with self.h.lock():
+            with self.assertRaises(i.HubError):
+                with self.h.lock(): pass
+    def test_29_extra_adapter(self):
+        with patch.dict(i.ADAPTERS,{'testagent':('test-cli','.test/RULES.md','.test/skills')}):
+            (self.root/'instructions/testagent.md').write_text('test-only'); cfg=i.load(self.h.config); cfg['platforms'].append('testagent'); i.save(self.h.config,cfg); self.native(agents=list(i.ADAPTERS)); self.apply(['testagent']); self.assertTrue((self.home/'.test/skills/local-test/SKILL.md').exists())
+    def test_30_instruction_integrity_conflict(self):
+        self.apply(['codex']); p=self.home/'.codex/AGENTS.md'; p.write_bytes(p.read_bytes().replace(b'Kwaliteit',b'Changed'))
+        with self.assertRaises(i.HubError): self.h.plan(['codex'])
+
+    def test_37_setup_partial_explicit_status(self):
+        with patch.object(i.shutil,'which',return_value=None):
+            r=self.h.setup(['codex'])
+        self.assertEqual(r['status'],'incomplete'); self.assertEqual(r['agents']['codex']['managed'],'in-sync'); self.assertEqual(len(r['agents']['codex']['missing_core']),6); self.assertEqual(r['native_acceptance'],'not-tested')
+    def test_38_setup_repairs_missing_owned_file(self):
+        self.native(); self.apply(['codex']); p=self.home/'.agents/skills/local-test/SKILL.md'; original=p.read_bytes(); p.unlink(); self.h.setup(['codex']); self.assertEqual(p.read_bytes(),original); self.assertFalse(self.h.plan(['codex'])['changes'])
+    def test_39_setup_repairs_missing_instruction(self):
+        self.apply(['claude']); p=self.home/'.claude/CLAUDE.md'; p.unlink(); self.h.setup(['claude']); self.assertTrue(p.exists())
+    def test_40_setup_auto_recovers(self):
+        tx=self.h.plan(['codex']); i.save(self.h.pending,tx); c=tx['changes'][0]; i.atomic(self.home/c['path'],i.dec(c['after']),c['after_mode']); self.h.setup(['codex']); self.assertFalse(self.h.pending.exists()); self.assertFalse(self.h.plan(['codex'])['changes'])
+    def test_41_reset_independent_of_broken_manifest(self):
+        self.apply(['claude']); self.h.manifest.write_text('broken'); self.h.config.write_text('broken'); self.apply(['claude'],True); self.assertFalse((self.home/'.claude/CLAUDE.md').exists()); self.assertEqual(i.load(self.h.ledger),{})
+    def test_42_reset_missing_owned_file(self):
+        self.apply(['codex']); (self.home/'.codex/AGENTS.md').unlink(); self.apply(['codex'],True); self.assertEqual(i.load(self.h.ledger),{})
+    def test_43_antigravity_frontmatter(self):
+        self.apply(['antigravity']); p=self.home/'.gemini/config/rules/agenthub.md'; self.assertTrue(p.read_bytes().startswith(b'---\ntrigger: always_on\n---\n')); self.apply(['antigravity'],True); self.assertFalse(p.exists())
+    def test_44_antigravity_unowned_rule_preserved(self):
+        p=self.home/'.gemini/config/rules/agenthub.md'; i.atomic(p,b'other rule');
+        with self.assertRaises(i.HubError): self.h.setup(['antigravity'])
+        self.assertEqual(p.read_bytes(),b'other rule')
+    def test_45_verify_detects_drift(self):
+        self.apply(['codex']); p=self.home/'.codex/AGENTS.md'; p.write_bytes(b'changed'); r=self.h.verify(['codex']); self.assertEqual(r['agents']['codex']['managed'],'blocked'); self.assertEqual(p.read_bytes(),b'changed')
+    def test_46_verify_without_install(self):
+        r=self.h.verify(['claude']); self.assertEqual(r['agents']['claude']['managed'],'not-installed-or-out-of-sync'); self.assertEqual(r['native_acceptance'],'not-tested'); self.assertEqual(list(self.home.iterdir()),[])
+    def test_47_setup_repeat_no_changes(self):
+        self.h.setup(['claude']); self.h.setup(['claude']); self.assertEqual(self.h.plan(['claude'])['changes'],[])
+    def test_48_reset_no_install(self):
+        self.apply(['codex'],True); self.assertEqual(list(self.home.iterdir()),[])
+    def test_49_setup_preserves_drifted_file(self):
+        self.apply(['codex']); p=self.home/'.codex/AGENTS.md'; p.write_text('user edit');
+        with self.assertRaises(i.HubError): self.h.setup(['codex'])
+        self.assertEqual(p.read_text(),'user edit')
+    def test_50_verify_override(self):
+        self.apply(['codex']); i.atomic(self.home/'.codex/AGENTS.override.md',b'user override'); r=self.h.verify(['codex']); self.assertTrue(any('override' in n for n in r['agents']['codex']['notes'])); self.assertEqual(r['status'],'incomplete')
+
+if __name__=='__main__': unittest.main()

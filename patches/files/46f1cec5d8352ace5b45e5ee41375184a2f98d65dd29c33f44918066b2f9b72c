@@ -1,0 +1,102 @@
+"""Adversarial tests added during the 3.6 security audit; all use disposable files."""
+import os, sys, shutil, tempfile, subprocess, unittest
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import install as i
+from catalog_fixture import make_workspace
+
+class SourceBoundaryTests(unittest.TestCase):
+    def test_git_environment_does_not_inherit_config(self):
+        with patch.dict(os.environ, {'GIT_CONFIG_COUNT':'1','GIT_CONFIG_KEY_0':'http.sslVerify','GIT_CONFIG_VALUE_0':'false','GIT_DIR':'/bad','GIT_EXEC_PATH':'/bad','GIT_SSH_COMMAND':'bad','GCM_INTERACTIVE':'always','SSH_ASKPASS':'bad'}):
+            env=i.git_environment()
+        for k in ('GIT_CONFIG_COUNT','GIT_CONFIG_KEY_0','GIT_CONFIG_VALUE_0','GIT_DIR','GIT_EXEC_PATH','GIT_SSH_COMMAND','GCM_INTERACTIVE','SSH_ASKPASS'):
+            self.assertNotIn(k,env)
+        self.assertEqual(env['GIT_CONFIG_GLOBAL'],os.devnull);self.assertEqual(env['GIT_TERMINAL_PROMPT'],'0')
+    def test_git_global_config_is_not_used(self):
+        with tempfile.TemporaryDirectory() as d:
+            config=Path(d)/'gitconfig';config.write_text('[audit]\n marker = unsafe\n')
+            with patch.dict(os.environ,{'GIT_CONFIG_GLOBAL':str(config)}):
+                self.assertNotIn(b'audit.marker',i.run(['git','config','--list']))
+    def test_reject_api_redirect_before_follow(self):
+        import urllib.request
+        with self.assertRaises(i.HubError): i.NoRedirect().redirect_request(urllib.request.Request('https://api.github.com/repos/a/b'),None,302,'redirect',{},'https://example.invalid/')
+    def test_actual_committed_blob_not_archive_projection(self):
+        with tempfile.TemporaryDirectory() as td:
+            p=Path(td);subprocess.run(['git','init','-q',str(p)],check=True);m=p/'skills/demo';m.mkdir(parents=True)
+            (m/'SKILL.md').write_text('---\nname: demo\ndescription: test\n---\nOriginal text.');(m/'ignored.md').write_text('original resource');(m/'subst.md').write_text('$Format:%H$');(p/'.gitattributes').write_text('skills/demo/ignored.md export-ignore\nskills/demo/subst.md export-subst\n')
+            def g(*args):return subprocess.check_output(['git','-C',str(p),*args],stderr=subprocess.DEVNULL).decode().strip()
+            g('add','.');g('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-m','fixture');sha=g('rev-parse','HEAD')
+            out=i.read_git_tree(p,sha,'skills/demo');self.assertEqual(out['skills/demo/ignored.md'][0],b'original resource');self.assertEqual(out['skills/demo/subst.md'][0],b'$Format:%H$')
+    def test_skill_metadata_cannot_be_forged_in_body(self):
+        for data in [b'---\nother: x\n---\nname: demo\ndescription: body\n',b'---\nname: demo\ndescription: no closing delimiter\n']:
+            with self.subTest(data=data),self.assertRaises(i.HubError):i.skill_metadata(data)
+        # The first name wins, as in the AI apps' YAML readers.
+        self.assertEqual(i.skill_metadata(b'---\nname: one\nname: two\ndescription: test\n---\n')[0],'one')
+    def test_changed_files_are_never_approved(self):
+        fs={'SKILL.md':(b'---\nname: demo\ndescription: fixture\nallowed-tools: Bash\n---\n',False)}
+        row={'online_import':True,'provenance':{'security':{'policy':i.SECURITY_POLICY,'stars':1,'license':None,'digest':i.tree_hash(fs)}}}
+        self.assertEqual(i.security_evidence(row,fs)['status'],'review-required')
+        changed={**fs,'extra.md':(b'added later',False)}
+        self.assertEqual(i.security_evidence(row,changed)['status'],'blocked')
+    def test_shell_metacharacters_in_prompt_path(self):
+        for path in ['/tmp/evil$(command)','/tmp/evil`command`','/tmp/quote"','/tmp/percent%PATH%','/tmp/line\nbreak']:
+            with self.subTest(path=path),self.assertRaises(i.HubError):i.validate_prompt_path(Path(path))
+        i.validate_prompt_path(Path('/tmp/gewone map met spaties'))
+    def test_exact_module_beyond_search_display_limit(self):
+        raw={'full_name':'owner/skills','private':False,'archived':False,'disabled':False,'fork':False,'stargazers_count':500,'license':{'spdx_id':'MIT'},'default_branch':'main'}
+        nodes=[{'path':f'skills/skill-{n:03}/SKILL.md','type':'blob','mode':'100644','sha':'a'*40} for n in range(305)]
+        with patch.object(i,'github_api',return_value=raw),patch.object(i,'remote_tree',return_value=nodes):
+            result=i.discover_repo('owner/skills','b'*40,'skills/skill-304')
+        self.assertEqual([x['id'] for x in result['modules']],['skill-304'])
+    def test_local_folder_without_git_metadata(self):
+        with tempfile.TemporaryDirectory() as td:
+            p=Path(td);(p/'SKILL.md').write_text('---\nname: demo\ndescription: test\n---\n');(p/'.env.example').write_text('KEY=')
+            self.assertIn('.env.example',i.files_in(p))
+            (p/'.git').mkdir(); (p/'.git'/'HEAD').write_text('ref')
+            with self.assertRaises(i.HubError): i.files_in(p)
+    @unittest.skipIf(os.name=='nt','POSIX special files')
+    def test_non_regular_files_and_dangling_symlinks(self):
+        with tempfile.TemporaryDirectory() as td:
+            p=Path(td);fifo=p/'fifo';os.mkfifo(fifo);link=p/'link';link.symlink_to(p/'missing')
+            for f in (fifo,link):
+                with self.assertRaises(i.HubError):i.read_file(f)
+            with self.assertRaises(i.HubError):i.atomic(link,b'blocked')
+
+class TransactionBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.base=Path(self.tmp.name);self.root=make_workspace(self.base/'hub');self.home=self.base/'home';self.home.mkdir()
+        self.h=i.Hub(self.root,self.home)
+    def tearDown(self):self.tmp.cleanup()
+    def native(self):
+        folder=self.base/'fixture';folder.mkdir();(folder/'SKILL.md').write_text('---\nname: audit-fixture\ndescription: test\n---\nSafe fixture.');self.h.import_local('audit-fixture',folder,'Synthetic fixture');r=self.h.entry(self.h.records(),'audit-fixture');self.h.approve('audit-fixture',r['digest'],'fixture','Reviewed fixture only');self.h.configure('audit-fixture','native',['codex']);self.h.setup(['codex']);return r
+    def test_ledger_cannot_claim_auth_file(self):
+        secret=self.home/'.codex/auth.json';i.atomic(secret,b'fixture-secret');i.save(self.h.ledger,{'.codex/auth.json':{'agent':'codex','kind':'skill','hash':i.sha(b'fixture-secret')}})
+        with self.assertRaises(i.HubError):self.h.plan(['codex'],reset=True)
+        self.assertEqual(secret.read_bytes(),b'fixture-secret')
+    def test_journal_cannot_change_unmanaged_instruction_text(self):
+        p=self.home/'.codex/AGENTS.md';i.atomic(p,b'user rules\n');tx=self.h.plan(['codex']);tx['changes'][0]['after']=i.enc(b'forged\n'+i.dec(tx['new']['.codex/AGENTS.md']['block']))
+        with self.assertRaises(i.HubError):self.h.apply(tx,True)
+        self.assertEqual(p.read_bytes(),b'user rules\n')
+    def test_journal_hash_mismatch(self):
+        self.native();tx=self.h.plan(['codex'],reset=True);c=next(c for c in tx['changes'] if c['path'].endswith('/SKILL.md'));c['before']=i.enc(b'forged')
+        with self.assertRaises(i.HubError):self.h.apply(tx,True)
+    def test_rollback_cannot_resurrect_removed_skill(self):
+        self.native();p=self.home/'.agents/skills/audit-fixture/SKILL.md';self.h.configure('audit-fixture',remove=True);self.h.setup(['codex']);self.assertFalse(p.exists())
+        with self.assertRaises(i.HubError):self.h.rollback()
+        self.assertFalse(p.exists())
+    def test_recovery_cannot_resurrect_disabled_skill(self):
+        self.native();self.h.configure('audit-fixture',enabled=False);tx=self.h.plan(['codex']);i.save(self.h.pending,tx);self.h._transition(tx);p=self.home/'.agents/skills/audit-fixture/SKILL.md';self.assertFalse(p.exists())
+        with self.assertRaises(i.HubError):self.h.recover()
+        self.assertFalse(p.exists());self.assertTrue(self.h.pending.exists())
+    @unittest.skipIf(os.name=='nt','POSIX executable bits')
+    def test_approved_mode_tampering_detected(self):
+        r=self.native();p=self.h.cache_folder(r['digest'],'audit-fixture')/'SKILL.md';p.chmod(0o700)
+        with self.assertRaises(i.HubError):self.h.approved_files(self.h.entry(self.h.records(),'audit-fixture'))
+    @unittest.skipIf(os.name=='nt','POSIX symlink fixture')
+    def test_workspace_control_symlink_refused(self):
+        target=self.base/'external.json';target.write_text('{}');self.h.manifest.unlink();self.h.manifest.symlink_to(target)
+        with self.assertRaises(i.HubError):i.Hub(self.root,self.home)
+        self.assertEqual(target.read_text(),'{}')
+
+if __name__=='__main__':unittest.main()

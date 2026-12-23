@@ -1,0 +1,8 @@
+// Runs before the first paint, so the chosen theme never flashes in another colour. lib/look.ts keeps the choice.
+(function () {
+  var look = {}, root = document.documentElement
+  try { look = JSON.parse(localStorage.getItem("agenthub-look") || "{}") || {} } catch (e) { /* first start */ }
+  var dark = look.mode === "dark" || (look.mode !== "light" && matchMedia("(prefers-color-scheme: dark)").matches)
+  root.classList.toggle("dark", dark)
+  if (typeof look.theme === "string") root.dataset.theme = look.theme
+})()

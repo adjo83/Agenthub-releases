@@ -1,0 +1,32 @@
+"""A small test catalog. The app itself ships an empty one; these tests cover the CLI's catalog."""
+import shutil
+from pathlib import Path
+
+import install as i
+
+CATALOG=Path(__file__).resolve().parents[2]/'tests'/'fixtures'/'catalog'
+
+
+def make_workspace(root):
+    """Fill root with the engine's settings and instructions plus the test catalog."""
+    root.mkdir(parents=True,exist_ok=True)
+    shutil.copy2(i.ROOT/'config.json',root/'config.json')
+    shutil.copytree(i.ROOT/'instructions',root/'instructions')
+    shutil.copy2(CATALOG/'manifest.json',root/'manifest.json')
+    shutil.copytree(CATALOG/'library',root/'library')
+    add_legal_fixture(root)
+    return root
+
+
+def add_legal_fixture(root):
+    """The legal skill's source is private and not in git. Without it, put a synthetic stand-in in this
+    temporary workspace only (as scripts/run_tests.py does), so the tests also run on their own."""
+    doc=i.load(root/'manifest.json'); r=next(r for r in doc['skills'] if r['id']==i.LEGAL_ID)
+    if r.get('digest') and (root/'library'/r['id']/r['digest']/'SKILL.md').is_file(): return
+    folder=root/'legal-fixture'; folder.mkdir()
+    (folder/'SKILL.md').write_text('---\nname: nl-eu-legal-compliance\ndescription: Synthetic fixture, not legal guidance\n---\nTest only.\n',encoding='utf-8')
+    for n in range(50): (folder/f'fixture-{n:02}.md').write_text('Synthetic test resource only.\n',encoding='utf-8')
+    fs=i.files_in(folder); digest=i.tree_hash(fs)
+    shutil.copytree(folder,root/'library'/r['id']/digest); shutil.rmtree(folder)
+    r.update(status='approved',digest=digest,native_name=i.LEGAL_ID,review={'license':'test only','evidence':'Synthetic fixture for isolated test','mode_hash':i.mode_hash(fs)})
+    i.save(root/'manifest.json',doc)

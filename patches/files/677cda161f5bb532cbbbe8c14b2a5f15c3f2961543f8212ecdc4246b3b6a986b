@@ -1,0 +1,233 @@
+"""Read an installed Windows app's own icon without starting any executable.
+
+Only fixed install locations are probed. No path, URL, icon contents or
+native command from the renderer is accepted. Missing icons are normal.
+"""
+from __future__ import annotations
+
+import base64
+import ctypes
+import json
+import os
+from pathlib import Path
+import stat
+import struct
+import sys
+import zlib
+
+import install as core
+
+SIZE=64
+KNOWN={
+    'codex':('OpenAI/Codex/Codex.exe','Codex/Codex.exe'),
+    'claude':('Claude/Claude.exe','Anthropic/Claude/Claude.exe'),
+    'antigravity':('Antigravity/Antigravity.exe','Google/Antigravity/Antigravity.exe'),
+    # Muse Code is documented as a terminal agent. Do not pass an unrelated
+    # Meta app's icon off as Muse.
+    'grok-desktop':('Grok Build/Grok Build.exe','Grok Build/GrokBuild.exe'),
+}
+
+PACKAGES={
+    'codex':('OpenAI.Codex_2p2nqsd0c76g0',('app/Codex.exe','app/ChatGPT.exe','Codex.exe')),
+    'claude':('Claude_pzs8sxrjxfjjc',('app/Claude.exe','Claude.exe')),
+}
+
+
+def _package_roots(family):
+    from ctypes import wintypes as w
+    kernel=ctypes.WinDLL('kernel32.dll',winmode=0x800)
+    count=w.UINT(0)
+    extent=w.UINT(0)
+    lookup=kernel.GetPackagesByPackageFamily
+    strings=ctypes.POINTER(ctypes.c_wchar_p)
+    lookup.argtypes=[w.LPCWSTR,ctypes.POINTER(w.UINT),strings,ctypes.POINTER(w.UINT),w.LPWSTR]
+    lookup.restype=w.LONG
+    if lookup(family,ctypes.byref(count),None,ctypes.byref(extent),None)!=122:
+        return
+    if not (1<=count.value<=16 and 1<=extent.value<=8192):
+        return
+    full=(ctypes.c_wchar_p*count.value)()
+    buffer=ctypes.create_unicode_buffer(extent.value)
+    if lookup(family,ctypes.byref(count),full,ctypes.byref(extent),buffer):
+        return
+    binary=kernel.GetPackagePathByFullName
+    binary.argtypes=[w.LPCWSTR,ctypes.POINTER(w.UINT),w.LPWSTR]
+    binary.restype=w.LONG
+    name,publisher=family.rsplit('_',1)
+    for i in range(count.value):
+        f=full[i]
+        if not (f and f.startswith(name+'_') and f.endswith('_'+publisher)):
+            continue
+        length=w.UINT()
+        if binary(f,ctypes.byref(length),None)!=122 or not 1<=length.value<=4096:
+            continue
+        path=ctypes.create_unicode_buffer(length.value)
+        if not binary(f,ctypes.byref(length),path):
+            yield Path(path.value)
+
+
+def _candidate(root,relative):
+    try:
+        # Keep lookup local and refuse redirects (symlinks, mounts or junctions).
+        if not root.is_absolute() or root!=root.resolve(strict=True):
+            return None
+        if os.name=='nt' and (not root.drive or len(root.drive)!=2 or root.drive[1]!=':'):
+            return None
+        item=core.safe_path(root,relative)
+        meta=item.lstat()
+        if (stat.S_ISREG(meta.st_mode) and meta.st_nlink==1 and
+            not (getattr(meta,'st_file_attributes',0)&0x400) and
+            0<meta.st_size<=700*1024*1024):
+            return item
+    except (OSError,ValueError,RuntimeError,core.HubError):
+        pass
+    return None
+
+
+def _rebranded_grok(root):
+    # The current Grok Build for Windows still installs Cursor.exe. An
+    # unrelated or older Cursor binary must not be presented as Grok Build.
+    executable=_candidate(root,'cursor/Cursor.exe')
+    product=_candidate(root,'cursor/resources/app/product.json')
+    if not executable or not product:
+        return None
+    def unique(pairs):
+        values={}
+        for key,value in pairs:
+            if key in values:
+                raise ValueError('repeated product key')
+            values[key]=value
+        return values
+    try:
+        cap=128*1024
+        if product.stat().st_size>cap:
+            return None
+        raw=core.read_file(product)
+        if not raw or len(raw)>cap:
+            return None
+        metadata=json.loads(raw,object_pairs_hook=unique)
+        if not isinstance(metadata,dict):
+            return None
+        declared=[metadata[k] for k in ('nameLong','productName') if k in metadata]
+        if declared and all(isinstance(s,str) and s.strip().casefold()=='grok build' for s in declared):
+            return executable
+    except (OSError,ValueError,TypeError,RuntimeError,core.HubError):
+        pass
+    return None
+
+
+def _png(pixels,size=SIZE):
+    expected=size*size*4
+    if len(pixels)!=expected or size>128 or size<=0:
+        return None
+    scanlines=bytearray()
+    has_alpha=False
+    for y in range(size):
+        scanlines.append(0)
+        for offset in range(y*size*4,(y+1)*size*4,4):
+            blue,green,red,alpha=pixels[offset:offset+4]
+            has_alpha|=bool(alpha)
+            if alpha:
+                # The DIB target contains premultiplied BGRA, not PNG RGBA.
+                scanlines.extend((min(255,(red*255+alpha//2)//alpha),
+                                  min(255,(green*255+alpha//2)//alpha),
+                                  min(255,(blue*255+alpha//2)//alpha),alpha))
+            else:
+                scanlines.extend(b'\0\0\0\0')
+    if not has_alpha:
+        return None
+    def chunk(kind,payload):
+        return struct.pack('>I',len(payload))+kind+payload+struct.pack('>I',zlib.crc32(kind+payload))
+    return (b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',size,size,8,6,0,0,0))+
+            chunk(b'IDAT',zlib.compress(scanlines))+chunk(b'IEND',b''))
+
+
+def _extract(path):
+    from ctypes import wintypes as w
+    handle=w.HANDLE
+    def api(dll,name,restype,*argtypes):
+        fn=getattr(dll,name)
+        fn.restype=restype
+        fn.argtypes=argtypes
+        return fn
+    user=ctypes.WinDLL('user32.dll',winmode=0x800)
+    gdi=ctypes.WinDLL('gdi32.dll',winmode=0x800)
+    take=api(user,'PrivateExtractIconsW',w.UINT,w.LPCWSTR,w.INT,w.INT,w.INT,
+             ctypes.POINTER(handle),ctypes.POINTER(w.UINT),w.UINT,w.UINT)
+    destroy=api(user,'DestroyIcon',w.BOOL,handle)
+    draw=api(user,'DrawIconEx',w.BOOL,handle,w.INT,w.INT,handle,w.INT,w.INT,w.UINT,handle,w.UINT)
+    create_dc=api(gdi,'CreateCompatibleDC',handle,handle)
+    create_dib=api(gdi,'CreateDIBSection',handle,handle,ctypes.c_void_p,w.UINT,
+                   ctypes.POINTER(ctypes.c_void_p),handle,w.DWORD)
+    select=api(gdi,'SelectObject',handle,handle,handle)
+    delete_dib=api(gdi,'DeleteObject',w.BOOL,handle)
+    delete_dc=api(gdi,'DeleteDC',w.BOOL,handle)
+    icon=handle()
+    try:
+        outcome=take(str(path),0,SIZE,SIZE,ctypes.byref(icon),None,1,0)
+        if outcome!=1 or not icon:
+            return None
+        dc=create_dc(None)
+        if not dc:
+            return None
+        try:
+            info=ctypes.create_string_buffer(struct.pack('<IiiHHIIiiII',40,SIZE,-SIZE,1,32,0,SIZE*SIZE*4,0,0,0,0))
+            bits=ctypes.c_void_p()
+            dib=create_dib(dc,info,0,ctypes.byref(bits),None,0)
+            if not dib:
+                return None
+            try:
+                previous=select(dc,dib)
+                if not previous or previous==ctypes.c_void_p(-1).value:
+                    return None
+                try:
+                    if not bits:
+                        return None
+                    ctypes.memset(bits,0,SIZE*SIZE*4)
+                    # DI_NORMAL paints the image and mask; it never runs the app.
+                    if not draw(dc,0,0,icon,SIZE,SIZE,0,None,3):
+                        return None
+                    return _png(ctypes.string_at(bits,SIZE*SIZE*4))
+                finally:
+                    select(dc,previous)
+            finally:
+                delete_dib(dib)
+        finally:
+            delete_dc(dc)
+    finally:
+        if icon:
+            destroy(icon)
+
+
+def installed(home):
+    if sys.platform!='win32':
+        return {}
+    roots=[home/'AppData/Local/Programs']
+    for key in ('ProgramFiles','ProgramFiles(x86)'):
+        setting=os.environ.get(key)
+        if setting:
+            roots.append(Path(setting))
+    output={}
+    for provider,paths in KNOWN.items():
+        targets=[(root,relative) for root in dict.fromkeys(roots) for relative in paths]
+        if provider in PACKAGES:
+            family,executables=PACKAGES[provider]
+            try:
+                targets[:0]=[(root,relative) for root in _package_roots(family)
+                             for relative in executables]
+            except (OSError,ValueError,AttributeError):
+                pass
+        candidates=[candidate for root,relative in targets
+                    if (candidate:=_candidate(root,relative)) is not None]
+        if provider=='grok-desktop':
+            candidates.extend(candidate for root in dict.fromkeys(roots)
+                              if (candidate:=_rebranded_grok(root)) is not None)
+        for path in candidates:
+            try:
+                data=_extract(path)
+            except (OSError,AttributeError,ValueError):
+                continue
+            if data and len(data)<=40_000:
+                output[provider]='data:image/png;base64,'+base64.b64encode(data).decode('ascii')
+                break
+    return output

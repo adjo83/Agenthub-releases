@@ -1,0 +1,253 @@
+import json
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import install as core
+import jetbrains_acp as acp
+
+WINDOWS = os.name == 'nt'
+MAGIC = b'MZ\x90\x00' if WINDOWS else b'\x7fELF'
+
+
+class Hub:
+    def __init__(self, base):
+        self.home = base / 'home'; self.home.mkdir()
+        self.state = base / 'state'; self.state.mkdir()
+        self.env = {}
+
+
+class JetBrainsAcpTests(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup)
+        self.h = Hub(Path(t.name))
+        self.file = self.h.home / '.jetbrains/acp.json'
+        self.all = {'antigravity', 'grok-desktop', 'muse'}
+
+    def ide(self, name='PyCharm2026.3'):
+        root = {'nt': 'AppData/Roaming/JetBrains'}.get(os.name, '.config/JetBrains')
+        if sys.platform == 'darwin':
+            root = 'Library/Application Support/JetBrains'
+        (self.h.home / root / name).mkdir(parents=True)
+
+    def install(self, agent):
+        if agent == 'antigravity':
+            p = self.h.home / ('AppData/Local/agy/bin/agy.exe' if WINDOWS else '.local/bin/agy')
+        elif agent == 'grok-desktop':
+            p = self.h.home / ('.grok/bin/grok.exe' if WINDOWS else '.grok/bin/grok')
+        else:
+            p = self.h.home / ('AppData/Local/Programs/muse/muse.cmd' if WINDOWS else '.local/bin/muse')
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b'@echo off\r\n' if p.suffix == '.cmd' else MAGIC + b'\0' * 60)
+        return p
+
+    def doc(self):
+        return json.loads(self.file.read_text(encoding='utf-8'))
+
+    def test_ides_from_2025_3_are_found_newest_per_product(self):
+        for name in ('PyCharm2025.2', 'PyCharm2026.1', 'PyCharm2026.3', 'WebStorm2026.3', 'IntelliJIdea2025.3', 'consentOptions'):
+            self.ide(name)
+        self.assertEqual(acp.ides(self.h), ['IntelliJ IDEA 2025.3', 'PyCharm 2026.3', 'WebStorm 2026.3'])
+
+    def test_adding_an_agent_keeps_everything_the_user_has(self):
+        self.ide(); exe = self.install('muse')
+        self.file.parent.mkdir()
+        self.file.write_text(json.dumps({'default_mcp_settings': {'use_idea_mcp': True},
+                                         'agent_servers': {'Mijn agent': {'command': 'x', 'args': ['acp']}}}), encoding='utf-8')
+        s = acp.set_agent(self.h, 'muse', True, True, self.all)
+        self.assertTrue(s['agents']['muse']['added'])
+        d = self.doc()
+        self.assertEqual(d['default_mcp_settings'], {'use_idea_mcp': True})
+        self.assertEqual(d['agent_servers']['Mijn agent'], {'command': 'x', 'args': ['acp']})
+        self.assertEqual(d['agent_servers']['Muse Code'], {'command': str(exe), 'args': ['acp']})
+        self.assertEqual(len(list((self.h.state / acp.BACKUPS).iterdir())), 1)
+
+    def test_two_changes_in_one_clock_tick_keep_both_backups(self):
+        self.ide(); self.install('muse')
+        self.file.parent.mkdir()
+        original = b'{"agent_servers": {"Mijn agent": {"command": "x"}}}'
+        self.file.write_bytes(original)
+        tick = datetime(2026, 12, 22, 12, 0, 0, 999999)
+        with patch.object(acp, 'datetime') as clock:
+            clock.now.return_value = tick
+            for on in (True, False, True):
+                acp.set_agent(self.h, 'muse', on, True, self.all)
+        copies = sorted((self.h.state / acp.BACKUPS).iterdir())  # By name, as the clean-up sorts them.
+        self.assertEqual(len(copies), 3)
+        self.assertEqual(copies[0].read_bytes(), original)
+        self.assertEqual(['Muse Code' in c.read_text(encoding='utf-8') for c in copies], [False, True, False])
+
+    def test_a_new_file_gets_only_the_agent(self):
+        self.ide(); exe = self.install('antigravity')
+        acp.set_agent(self.h, 'antigravity', True, True, self.all)
+        self.assertEqual(self.doc(), {'agent_servers': {'Antigravity': {'command': str(exe), 'args': ['acp']}}})
+        acp.set_agent(self.h, 'antigravity', True, True, self.all)  # Again: unchanged.
+        self.assertEqual(list(self.doc()['agent_servers']), ['Antigravity'])
+
+    def test_grok_runs_as_agent_stdio(self):
+        self.ide(); self.install('grok-desktop')
+        acp.set_agent(self.h, 'grok-desktop', True, True, self.all)
+        self.assertEqual(self.doc()['agent_servers']['Grok Build']['args'], ['agent', 'stdio'])
+
+    def test_an_entry_the_user_made_with_that_name_is_never_touched(self):
+        self.ide(); self.install('muse')
+        self.file.parent.mkdir()
+        self.file.write_text(json.dumps({'agent_servers': {'Muse Code': {'command': 'eigen'}}}), encoding='utf-8')
+        s = acp.status(self.h, self.all)['agents']['muse']
+        self.assertTrue(s['own']); self.assertFalse(s['added'])
+        before = self.file.read_bytes()
+        with self.assertRaises(core.HubError):
+            acp.set_agent(self.h, 'muse', True, True, self.all)
+        with self.assertRaises(core.HubError):
+            acp.set_agent(self.h, 'muse', False, True, self.all)
+        self.assertEqual(self.file.read_bytes(), before)
+        self.assertFalse(acp.remove(self.h, 'muse'))
+        self.assertEqual(self.file.read_bytes(), before)
+
+    def test_turning_off_removes_only_agenthubs_entry(self):
+        self.ide(); self.install('muse'); self.install('antigravity')
+        acp.set_agent(self.h, 'muse', True, True, self.all)
+        acp.set_agent(self.h, 'antigravity', True, True, self.all)
+        s = acp.set_agent(self.h, 'muse', False, True, self.all)
+        self.assertFalse(s['agents']['muse']['added'])
+        self.assertEqual(list(self.doc()['agent_servers']), ['Antigravity'])
+
+    def test_an_entry_changed_by_the_user_after_adding_is_left_alone(self):
+        self.ide(); self.install('muse')
+        acp.set_agent(self.h, 'muse', True, True, self.all)
+        d = self.doc(); d['agent_servers']['Muse Code']['env'] = {'X': '1'}
+        self.file.write_text(json.dumps(d), encoding='utf-8')
+        self.assertTrue(acp.status(self.h, self.all)['agents']['muse']['own'])
+        with self.assertRaises(core.HubError):
+            acp.set_agent(self.h, 'muse', False, True, self.all)
+        self.assertEqual(self.doc()['agent_servers']['Muse Code']['env'], {'X': '1'})
+
+    def test_damaged_or_odd_files_are_refused_and_left_as_they_are(self):
+        self.ide(); self.install('muse')
+        self.file.parent.mkdir()
+        for raw in (b'{"agent_servers": ', b'\xef\xbb\xbf{}', b'// x\n{}', b'[]', b'{"agent_servers": []}',
+                    b'{"a": 1, "a": 2}', b' ' * (acp.LIMIT + 1)):
+            with self.subTest(raw=raw[:20]):
+                self.file.write_bytes(raw)
+                self.assertIn('error', acp.status(self.h, self.all))
+                with self.assertRaises(core.HubError):
+                    acp.set_agent(self.h, 'muse', True, True, self.all)
+                self.assertEqual(self.file.read_bytes(), raw)
+
+    def test_a_linked_settings_file_is_refused(self):
+        self.ide(); self.install('muse')
+        real = self.h.home / 'elders.json'; real.write_text('{}', encoding='utf-8')
+        self.file.parent.mkdir()
+        try:
+            self.file.symlink_to(real)
+        except OSError:
+            self.skipTest('cannot create links here')
+        with self.assertRaises(core.HubError):
+            acp.set_agent(self.h, 'muse', True, True, self.all)
+        self.assertEqual(real.read_text(encoding='utf-8'), '{}')
+
+    def test_needs_confirmation_a_linked_app_its_program_and_an_ide(self):
+        self.install('muse')
+        with self.assertRaises(core.HubError):
+            acp.set_agent(self.h, 'muse', True, True, self.all)  # No JetBrains IDE.
+        self.ide()
+        for args in (('muse', True, False, self.all), ('muse', True, True, set()),
+                     ('antigravity', True, True, self.all), ('codex', True, True, {'codex'})):
+            with self.subTest(args=args[:3]), self.assertRaises(core.HubError):
+                acp.set_agent(self.h, *args)
+        self.assertFalse(self.file.exists())
+
+    def test_turning_off_works_after_the_app_was_unlinked(self):
+        self.ide(); self.install('muse')
+        acp.set_agent(self.h, 'muse', True, True, self.all)
+        s = acp.status(self.h, set())['agents']['muse']
+        self.assertTrue(s['added']); self.assertFalse(s['connected'])
+        acp.set_agent(self.h, 'muse', False, True, set())
+        self.assertEqual(self.doc()['agent_servers'], {})
+
+    def test_a_moved_program_is_reported_and_turning_on_again_updates_it(self):
+        self.ide(); exe = self.install('muse')
+        acp.set_agent(self.h, 'muse', True, True, self.all)
+        exe.unlink()
+        self.assertTrue(acp.status(self.h, self.all)['agents']['muse']['moved'])
+        self.assertFalse(acp.status(self.h, self.all)['agents']['muse']['available'])
+        exe = self.install('muse')
+        acp.set_agent(self.h, 'muse', True, True, self.all)
+        self.assertFalse(acp.status(self.h, self.all)['agents']['muse']['moved'])
+
+    def test_reset_removes_agenthubs_entry(self):
+        self.ide(); self.install('grok-desktop')
+        acp.set_agent(self.h, 'grok-desktop', True, True, self.all)
+        self.assertTrue(acp.remove(self.h, 'grok-desktop'))
+        self.assertEqual(self.doc()['agent_servers'], {})
+        self.assertFalse(acp.remove(self.h, 'grok-desktop'))
+
+    def test_a_failed_record_leaves_acp_json_unchanged(self):
+        self.ide(); self.install('muse')
+        with patch.object(acp.core, 'save', side_effect=OSError('vergrendeld')), self.assertRaises(OSError):
+            acp.set_agent(self.h, 'muse', True, True, self.all)
+        self.assertFalse(self.file.exists())
+        acp.set_agent(self.h, 'muse', True, True, self.all)
+        self.assertTrue(acp.status(self.h, self.all)['agents']['muse']['added'])
+
+    def test_an_entry_the_ide_rewrote_with_an_empty_env_is_still_agenthubs(self):
+        self.ide(); self.install('muse')
+        acp.set_agent(self.h, 'muse', True, True, self.all)
+        d = self.doc(); d['agent_servers']['Muse Code']['env'] = {}
+        self.file.write_text(json.dumps(d, separators=(',', ':')), encoding='utf-8')
+        self.assertTrue(acp.status(self.h, self.all)['agents']['muse']['added'])
+        acp.set_agent(self.h, 'muse', False, True, self.all)
+        self.assertEqual(self.doc()['agent_servers'], {})
+
+    def test_numbers_json_cannot_hold_are_refused(self):
+        self.ide(); self.install('muse')
+        self.file.parent.mkdir()
+        for raw in (b'{"x": 1e400}', b'{"x": NaN}', b'{"x": Infinity}'):
+            with self.subTest(raw=raw):
+                self.file.write_bytes(raw)
+                with self.assertRaises(core.HubError):
+                    acp.set_agent(self.h, 'muse', True, True, self.all)
+                self.assertEqual(self.file.read_bytes(), raw)
+
+    def test_a_change_by_the_ide_while_writing_is_not_lost(self):
+        self.ide(); self.install('muse')
+        self.file.parent.mkdir(); self.file.write_text('{}', encoding='utf-8')
+        real = acp.core.read_file
+        calls = []
+        def ide_writes(path):
+            data = real(path)
+            if path == self.file and not calls:
+                calls.append(1)
+                self.file.write_text('{"agent_servers": {"IDE": {"command": "x"}}}', encoding='utf-8')
+            return data
+        with patch.object(acp.core, 'read_file', side_effect=ide_writes), self.assertRaises(core.HubError):
+            acp.set_agent(self.h, 'muse', True, True, self.all)
+        self.assertEqual(list(self.doc()['agent_servers']), ['IDE'])
+
+    @unittest.skipIf(WINDOWS, 'POSIX install layout')
+    def test_posix_launchers_and_links_inside_the_vendor_folder_are_found(self):
+        muse = self.h.home / '.local/bin/muse'; muse.parent.mkdir(parents=True)
+        muse.write_bytes(b'#!/bin/sh\nexec muse-bin "$@"\n')
+        self.assertEqual(acp.command(self.h, 'muse'), str(muse))
+        real = self.h.home / '.grok/versions/1/grok'; real.parent.mkdir(parents=True); real.write_bytes(MAGIC + b'\0' * 60)
+        link = self.h.home / '.grok/bin/grok'; link.parent.mkdir(parents=True); link.symlink_to(real)
+        self.assertEqual(acp.command(self.h, 'grok-desktop'), str(link))
+        outside = self.h.home / 'elders'; outside.write_bytes(MAGIC + b'\0' * 60)
+        link.unlink(); link.symlink_to(outside)
+        self.assertIsNone(acp.command(self.h, 'grok-desktop'))
+
+    def test_status_names_the_built_in_agents_and_the_file(self):
+        self.ide()
+        s = acp.status(self.h, set())
+        self.assertEqual(s['file'], '~/.jetbrains/acp.json')
+        self.assertEqual(s['builtin'], ['claude', 'codex'])
+        self.assertEqual(set(s['agents']), self.all)
+
+
+if __name__ == '__main__':
+    unittest.main()

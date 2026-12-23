@@ -1,0 +1,80 @@
+import json, tempfile, shutil, sys, unittest, subprocess, hashlib
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import install as i
+from catalog_fixture import make_workspace
+
+class ReleaseInventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(); self.base=Path(self.tmp.name); self.root=make_workspace(self.base/'hub'); self.home=self.base/'home'; self.home.mkdir()
+        self.h=i.Hub(self.root,self.home)
+    def tearDown(self): self.tmp.cleanup()
+    def test_release_excluded_from_all_routine_searches_and_native(self):
+        for a in i.ADAPTERS:
+            self.assertNotIn(i.LEGAL_ID,[r['id'] for r in self.h.find('privacy gdpr legal release tracking cookie',a)])
+        self.h.setup(list(i.ADAPTERS))
+        for a,(_,instr,root) in i.ADAPTERS.items():
+            self.assertFalse((self.home/root/i.LEGAL_ID/'SKILL.md').exists()); text=(self.home/instr).read_text(encoding='utf-8'); self.assertIn('Alleen vlak vóór',text); self.assertIn('geen NL/EU-skill',text); self.assertNotIn('wezenlijke juridische keuzes',text); self.assertIn('release-check --agent '+a,text)
+            result=self.h.release_check(a); self.assertEqual(result['status'],'review-required'); self.assertTrue(Path(result['path']).is_file())
+    def test_migrate_legacy_native_install_preserves_user_files(self):
+        doc=i.load(self.h.manifest); legal=self.h.entry(doc,i.LEGAL_ID); legal['scope']='native'; i.save(self.h.manifest,doc); ledger={}
+        fs=self.h.approved_files(legal)
+        for a,(_,instr,root) in i.ADAPTERS.items():
+            block=i.BEGIN+b'OLD: wezenlijke juridische keuzes'+i.END; i.atomic(self.home/instr,(b'User rules\n' if a!='antigravity' else b'')+block); ledger[instr]={'agent':a,'kind':'instruction','block':i.enc(block)}
+            for rel,(data,_) in fs.items():
+                path=root+'/'+i.LEGAL_ID+'/'+rel; i.atomic(self.home/path,data); ledger[path]={'agent':a,'kind':'skill','hash':i.sha(data)}
+        i.save(self.h.ledger,ledger); self.h.setup(list(i.ADAPTERS)); self.assertEqual(self.h.entry(i.load(self.h.manifest),i.LEGAL_ID)['scope'],'release')
+        self.assertIn('User rules',(self.home/'.codex/AGENTS.md').read_text(encoding='utf-8')); self.assertNotIn('OLD:',(self.home/'.codex/AGENTS.md').read_text(encoding='utf-8'))
+        for a,(_,_,root) in i.ADAPTERS.items(): self.assertFalse((self.home/root/i.LEGAL_ID/'SKILL.md').exists())
+        self.assertTrue(Path(self.h.release_check('codex')['path']).exists()); self.assertFalse(self.h.plan(list(i.ADAPTERS))['changes'])
+        with self.assertRaises(i.HubError): self.h.rollback()
+    def test_release_only_scope_and_unavailable_gate(self):
+        with self.assertRaises(i.HubError): self.h.configure(i.LEGAL_ID,'native')
+        self.h.configure(i.LEGAL_ID,enabled=False); self.h.setup(['codex'])
+        with self.assertRaises(i.HubError): self.h.release_check('codex')
+        self.h.configure(i.LEGAL_ID,enabled=True); result=self.h.release_check('codex'); Path(result['path']).write_text('corrupt')
+        self.h.setup(['codex']) # routine setup does not load or depend on the legal source
+        with self.assertRaises(i.HubError): self.h.release_check('codex')
+    def test_unmanaged_legal_copy_reported_not_deleted(self):
+        p=self.home/'.agents/skills/nl-eu-legal-compliance/SKILL.md'; i.atomic(p,b'user copy'); result=self.h.setup(['codex']); self.assertEqual(p.read_bytes(),b'user copy'); self.assertTrue(any('Niet-beheerde juridische skill' in n for n in result['agents']['codex']['notes']))
+    def test_inventory_and_batch_atomic_validation(self):
+        rows=self.h.inventory(); self.assertEqual(len(rows),10); self.assertEqual(sum(r['downloaded'] for r in rows),2); self.assertEqual(next(r for r in rows if r['id']==i.LEGAL_ID)['scope'],'release')
+        old=self.h.manifest.read_bytes()
+        with self.assertRaises(i.HubError): self.h.batch_configure(['frontend-design','not-real'],False)
+        self.assertEqual(old,self.h.manifest.read_bytes()); self.h.batch_configure(['frontend-design','threejs-r3f'],False,['claude']); self.assertTrue(all(not self.h.entry(self.h.records(),name)['enabled'] for name in ['frontend-design','threejs-r3f']))
+    def test_search_and_discover_only_public_regular_skill_modules(self):
+        found=lambda stars:{'total_count':1,'items':[{'full_name':'owner/repo','description':'React skills','stargazers_count':stars,'private':False,'archived':False,'disabled':False,'fork':False,'license':{'spdx_id':'MIT'}}]}
+        with patch.object(i,'github_api',return_value=found(i.MIN_STARS)) as api:
+            r=i.search_repos('React'); self.assertEqual(r['repositories'][0]['repo'],'owner/repo'); self.assertIn('is:public',api.call_args.args[1]['q'])
+        # Below the floor of 1000 stars a collection is not offered at all.
+        with patch.object(i,'github_api',return_value=found(i.MIN_STARS-100)):
+            self.assertEqual(i.search_repos('React')['repositories'],[])
+        with patch.object(i,'github_api',return_value={'full_name':'owner/repo','private':False,'archived':False,'disabled':False,'fork':False,'stargazers_count':i.MIN_STARS,'default_branch':'main','license':{'spdx_id':'MIT'}}),patch.object(i,'remote_head',return_value='a'*40),patch.object(i,'remote_tree',return_value=[{'path':'skills/react/SKILL.md','type':'blob','mode':'100644','sha':'b'*40},{'path':'skills/link/SKILL.md','type':'blob','mode':'120000','sha':'b'*40},{'path':'../escape/SKILL.md','type':'blob','mode':'100644','sha':'b'*40}]):
+            r=i.discover_repo('https://github.com/owner/repo'); self.assertEqual([x['id'] for x in r['modules']],['react']); self.assertFalse(r['truncated']); self.assertEqual(r['rejected_modules'],2)
+        for bad in ['https://evil.example/owner/repo','../repo','owner/repo/extra']:
+            with self.assertRaises(i.HubError): i.repo_name(bad)
+    @unittest.skipUnless(shutil.which('git'),'Git required')
+    def test_remote_register_real_pinned_git_archive_and_review(self):
+        # Offline fixture: genuine Git objects, isolated fresh bare repository; only network transport is substituted.
+        repo='https://github.com/fixture/skills'; source=self.base/'git'; source.mkdir(); subprocess.run(['git','init','-q',str(source)],check=True)
+        folder=source/'skills/demo'; folder.mkdir(parents=True); data=b'---\nname: demo\ndescription: Test fixture\n---\nOriginal skill\n'; (folder/'SKILL.md').write_bytes(data); (folder/'notes.md').write_text('resource'); (source/'LICENSE').write_text('fixture license')
+        def git(*args): return subprocess.check_output(['git','-C',str(source),*args],stderr=subprocess.DEVNULL).decode().strip()
+        git('add','.'); git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-m','fixture'); commit=git('rev-parse','HEAD'); blob=git('rev-parse','HEAD:skills/demo/SKILL.md')
+        discovery={'modules':[{'path':'skills/demo','blob':blob}],'security':{'policy':i.SECURITY_POLICY,'stars':900,'license':'MIT'}}
+        def local_transport(cache,repo,commit):
+            subprocess.run(['git','clone','-q','--bare',str(source),str(cache)],check=True)
+        with patch.object(i,'discover_repo',return_value=discovery) as lookup,patch.object(i,'fetch_git_commit',side_effect=local_transport):
+            r=self.h.register_remote('demo','fixture/skills','skills/demo',commit,blob)
+        lookup.assert_called_once_with(repo,commit,'skills/demo')
+        self.assertTrue(self.h.review_inventory('demo')['can_trust'])
+        self.assertEqual(r['status'],'staged'); rec=self.h.entry(self.h.records(),'demo'); dest=self.h.cache_folder(rec['digest'],'demo'); self.assertEqual((dest/'SKILL.md').read_bytes(),data); self.assertTrue((dest/'notes.md').exists()); self.assertTrue((dest/'LICENSE').exists()); self.assertFalse((self.home/'.agents/skills/demo').exists()); self.h.approve('demo',rec['digest'],'fixture','Reviewed fixture only'); self.h.configure('demo','native',['codex']); self.h.setup(['codex']); row=next(x for x in self.h.inventory() if x['id']=='demo'); self.assertEqual(row['installed'],[{'agent':'codex','status':'present'}]); (self.home/'.agents/skills/demo/notes.md').write_text('drift'); self.assertEqual(next(x for x in self.h.inventory() if x['id']=='demo')['installed'][0]['status'],'drift')
+        with patch.object(i,'discover_repo',side_effect=AssertionError('No lookup for an unchanged approved pin')):
+            previous=self.h.manifest.read_bytes()
+            result=self.h.register_remote('other','fixture/skills','skills/demo',commit,blob,['claude'])
+        self.assertEqual(result,{'id':'demo','status':'existing','reviewed':True})
+        self.assertEqual(previous,self.h.manifest.read_bytes())
+    def test_failed_registration_retained_for_retry(self):
+        with patch.object(i,'discover_repo',return_value={'modules':[{'path':'skills/new-skill','blob':'b'*40}]}), patch.object(self.h,'fetch',side_effect=i.HubError('DNS unavailable')):
+            result=self.h.register_remote('new-skill','owner/repo','skills/new-skill','a'*40,'b'*40)
+        self.assertEqual(result['status'],'blocked'); self.assertEqual(self.h.entry(self.h.records(),'new-skill')['status'],'pending')

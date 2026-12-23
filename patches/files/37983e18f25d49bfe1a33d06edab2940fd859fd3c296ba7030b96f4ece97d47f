@@ -1,0 +1,116 @@
+"""Advanced search: deterministic public-API fixtures, no real installs."""
+import json, sys, unittest
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import install as i
+
+def repo(name,stars=100,**kwargs):
+    # Star counts are written at a tenth of their size: the floor is 1000, so 99 here is just under it.
+    return dict(full_name=name,private=False,archived=False,disabled=False,fork=False,stargazers_count=stars*10,license={'spdx_id':'MIT'},description='',pushed_at='2099-12-01T10:00:00Z',topics=['agent-skills']) | kwargs
+
+class AdvancedSearchTests(unittest.TestCase):
+    def test_only_skill_and_plugin_repositories_are_shown(self):
+        # An app that only keeps skills for its own developers is not a skill source.
+        app=repo('example/openclaw',400000,description='The AI that really does things.',topics=['ai','assistant'])
+        tagged=repo('example/studio',300000,description='Your AI workspace for models and agents.',topics=['agent-skills'])
+        chat=repo('example/chat',200000,description='The open-source app to chat with agents, with skills.',topics=['skills'])
+        plugins=repo('example/tools',900,description='Plugins for Claude Code',topics=[])
+        skills=repo('example/kit',800,description='',topics=['claude-skills'])
+        named=repo('example/design-skill',700,description='A design app for agents',topics=[])
+        with patch.object(i,'github_api',return_value={'items':[app,tagged,chat,plugins,skills,named]}):
+            out=i.search_repos('assistant',{})
+        self.assertEqual(sorted(x['repo'] for x in out['repositories']),['example/design-skill','example/kit','example/tools'])
+    def test_deep_search_deduplicates_and_prioritizes_relevance(self):
+        exact=repo('owner/react-skills',200,description='React guidance')
+        broad=repo('owner/popular-skills',100000,description='General development')
+        with patch.object(i,'github_api',side_effect=[{'items':[broad,exact]},{'items':[exact]},{'items':[repo('owner/weak',99)]}]) as api:
+            r=i.search_repos('React',{})
+        self.assertEqual(api.call_count,3); self.assertEqual(r['requests'],3)
+        self.assertEqual([x['repo'] for x in r['repositories']],['owner/react-skills','owner/popular-skills']); self.assertEqual(r['filtered'],1)
+        self.assertTrue(any('in:readme' in c.args[1]['q'] for c in api.call_args_list))
+        self.assertTrue(all('stars:>=1000' in c.args[1]['q'] for c in api.call_args_list))
+    def test_quick_mode_sort_and_local_filters(self):
+        rows=[repo('owner/b',9000,topics=['agent-skills']),repo('owner/a',5000,topics=['agent-skills']),repo('wrong/c',90000,topics=['agent-skills']),repo('owner/low',100,topics=['agent-skills']),repo('owner/license',9000,license={'spdx_id':'Apache-2.0'},topics=['agent-skills']),repo('owner/old',9000,pushed_at='2000-01-01T00:00:00Z',topics=['agent-skills']),repo('owner/topic',9000,topics=['other'])]
+        with patch.object(i,'github_api',return_value={'items':rows}) as api:
+            r=i.search_repos('React',{'min_stars':10000,'days':90,'owner':'owner','license':'MIT','topic':'agent-skills','sort':'stars','deep':False})
+        self.assertEqual(api.call_count,1); q=api.call_args.args[1]['q']; self.assertIn('stars:>=1000',q); self.assertIn('pushed:>=',q);self.assertIn('user:owner',q); self.assertIn('license:mit',q); self.assertIn('topic:agent-skills',q)
+        self.assertEqual([x['repo'] for x in r['repositories']],['owner/b','owner/a']);self.assertEqual(r['filtered'],5)
+    def test_injection_and_invalid_filters(self):
+        for options in [{'min_stars':0},{'min_stars':True},{'owner':'x OR fork:true'},{'topic':'foo stars:0'},{'license':'NOASSERTION'},{'sort':'bad'},{'days':-1},{'deep':'true'},[],{'extra':1}]:
+            with self.subTest(options=options),self.assertRaises(i.HubError): i.search_repos('test',options)
+        with patch.object(i,'github_api',return_value={'items':[]}) as api:
+            i.search_repos('React OR stars:0 fork:true',{'deep':False})
+        q=api.call_args.args[1]['q'];self.assertNotIn('stars:0',q);self.assertNotIn('fork:true',q);self.assertIn('fork:false',q);self.assertIn('stars:>=1000',q)
+    def test_conflicting_duplicate_metadata_fails_closed(self):
+        r=repo('owner/skills');bad=repo('OWNER/skills',1)
+        with patch.object(i,'github_api',side_effect=[{'items':[r]},{'items':[bad]},{'items':[r]}]):
+            out=i.search_repos('test',{})
+        self.assertEqual(out['repositories'],[]);self.assertEqual(out['filtered'],1)
+    def test_partial_results_and_failure(self):
+        with patch.object(i,'github_api',side_effect=[{'items':[repo('owner/skills')],'total_count':60},i.HubError('rate limit')]) as api:
+            r=i.search_repos('test',{})
+        self.assertEqual(api.call_count,2);self.assertTrue(r['incomplete']);self.assertEqual(r['errors'],['rate limit']);self.assertEqual(len(r['repositories']),1)
+        with patch.object(i,'github_api',side_effect=i.HubError('DNS unavailable')) as api,self.assertRaises(i.HubError):i.search_repos('test',{})
+        self.assertEqual(api.call_count,1)
+    def test_sort_recent_forks_and_alias(self):
+        a=repo('owner/a',1000,pushed_at='2025-01-01T00:00:00Z',forks_count=90);b=repo('owner/b',2000,pushed_at='2026-01-01T00:00:00Z',forks_count=20)
+        with patch.object(i,'github_api',return_value={'items':[a,b]}) as api:
+            self.assertEqual(i.search_repos('postgres',{'sort':'updated'})['repositories'][0]['repo'],'owner/b');self.assertTrue(any('postgresql' in c.args[1]['q'] for c in api.call_args_list))
+            self.assertEqual(i.search_repos('postgres',{'sort':'forks'})['repositories'][0]['repo'],'owner/a')
+
+    def test_exact_name_beats_popularity_and_suppresses_readme_only_filler(self):
+        exact=repo('example/impeccable',150,description='A design skill for coding agents')
+        filler=repo('example/toolbox',1000000,description='Projects of the week')
+        unsafe=repo('example/another-impeccable',200000,license={'spdx_id':'CC-BY-NC-4.0'})
+        with patch.object(i,'github_api',side_effect=[{'items':[filler]},{'items':[filler]},{'items':[exact,unsafe]}]):
+            out=i.search_repos('Impeccable',{})
+        self.assertEqual([x['repo'] for x in out['repositories']],['example/impeccable'])
+        self.assertEqual(out['filtered'],1)
+
+    def test_natural_language_search_and_term_boundaries(self):
+        below=repo('example/designs',1000000,description='Frontend news desk')
+        exact=repo('example/frontend-design',110,description='Frontend design skill')
+        with patch.object(i,'github_api',return_value={'items':[below,exact]}) as api:
+            out=i.search_repos('Ik wil een mooie website maken',{})
+        self.assertEqual(out['interpreted_query'],'frontend design')
+        self.assertEqual(out['repositories'][0]['repo'],'example/frontend-design')
+        self.assertIn('"frontend" "design"',api.call_args_list[0].args[1]['q'])
+
+    def test_direct_lane_refuses_generic_repos_and_keeps_real_skills(self):
+        generic=repo('example/awesome',1000000,description='Design utilities for people',topics=[])
+        skill=repo('example/design-helper',150,description='Claude skill for web design')
+        with patch.object(i,'github_api',side_effect=[{'items':[]},{'items':[]},{'items':[generic,skill]}]):
+            rows=i.search_repos('design',{})['repositories']
+        self.assertEqual([x['repo'] for x in rows],['example/design-helper'])
+
+    def test_deep_search_uses_bounded_typo_recall_without_losing_original_query(self):
+        skill=repo('example/frontend-design',110,description='A Claude skill')
+        with patch.object(i,'github_api',side_effect=[{'items':[]},{'items':[]},{'items':[skill]}]) as api:
+            r=i.search_repos('frnotend desgin',{})
+        self.assertIn('"frnotend" "desgin"',api.call_args_list[0].args[1]['q'])
+        self.assertIn('"frontend" "design"',api.call_args_list[2].args[1]['q'])
+        self.assertEqual(r['suggested_query'],'frontend design')
+        self.assertEqual(r['repositories'][0]['repo'],'example/frontend-design')
+
+    def test_bilingual_task_queries_share_intent(self):
+        cases=[
+            ('Ik wil een mooie website maken','Please design a website','frontend design'),
+            ('Ik wil mijn database migreren','Help me with database migration','database migration'),
+            ('Ik wil de gebruikersinterface','I want a user interface','ui ux'),
+            ('Ik wil de browser automatiseren', 'Browser automation', 'browser automation'),
+        ]
+        for dutch,english,expected in cases:
+            with self.subTest(dutch=dutch,english=english):
+                self.assertEqual(i.search_intent(dutch),expected.split())
+                self.assertEqual(i.search_intent(english),expected.split())
+
+    def test_long_task_uses_one_bounded_concept_query_and_same_filters(self):
+        skill=repo('owner/mobile-app-skill',120,description='React Native and Expo skill',topics=['react-native'])
+        generic=repo('owner/unrelated',999999,description='Expo and React Native benchmark',topics=[])
+        with patch.object(i,'github_api',side_effect=[{'items':[]},{'items':[]},{'items':[generic,skill]}]) as api:
+            r=i.search_repos('I need one app for both iOS and Android',{})
+        self.assertEqual(api.call_count,3)
+        self.assertEqual(r['assisted_query'],'react native')
+        self.assertEqual([(x['repo'],x['matched_intents']) for x in r['repositories']],[('owner/mobile-app-skill',1)])
+        self.assertTrue(all('stars:>=1000' in c.args[1]['q'] for c in api.call_args_list))

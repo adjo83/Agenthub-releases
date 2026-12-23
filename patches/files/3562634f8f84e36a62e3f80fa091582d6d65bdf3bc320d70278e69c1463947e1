@@ -1,0 +1,502 @@
+"""One-click skill store: README, install, update and remove for each AI app.
+
+One central place for all five AI apps. Codex, Claude Code and Antigravity use
+the engine's transactional planner and ledger; Muse Code and Grok Build get the
+same approved files copied into their own skills folder, recorded in a small
+store ledger so AgentHub only ever replaces or removes folders it placed.
+"""
+from __future__ import annotations
+
+import base64
+import os
+import shutil
+import tempfile
+from pathlib import Path
+
+import cli_reset
+import desktop_skills
+import install as core
+
+README_LIMIT = 200 * 1024
+# Every app with a skills folder; the order is the order shown in the app.
+APPS = tuple(desktop_skills.PROFILES)
+# Apps outside the engine's planner: AgentHub copies skills there itself.
+EXTRA = tuple(a for a in APPS if a not in core.ADAPTERS)
+PLACEMENTS = 'state/store-placements.json'
+
+
+def readme(repo):
+    """The repository README as plain text, for display only."""
+    name = core.repo_name(repo)
+    try:
+        raw = core.github_api('repos/' + name + '/readme')
+    except core.HubError:
+        return {'repo': name, 'text': '', 'found': False}
+    content = raw.get('content') if isinstance(raw, dict) else None
+    if not isinstance(content, str) or raw.get('encoding') != 'base64':
+        return {'repo': name, 'text': '', 'found': False}
+    try:
+        data = base64.b64decode(content, validate=False)[:README_LIMIT]
+        text = data.decode('utf-8', 'replace')
+    except (ValueError, TypeError):
+        return {'repo': name, 'text': '', 'found': False}
+    return {'repo': name, 'text': text, 'found': True, 'truncated': len(data) >= README_LIMIT}
+
+
+def _reason(error):
+    """A short, readable reason for a skill that could not be installed."""
+    if isinstance(error, OSError) and error.errno == 22 and os.name == 'nt' and error.filename:
+        # Windows refuses to create a file with a valid name mostly when the virus scanner blocks it.
+        return ('Windows liet een bestand van deze skill niet opslaan; meestal blokkeert de virusscanner het: '
+                + Path(str(error.filename)).name)[:300]
+    return str(error)[:300]
+
+
+def _free_id(doc, wanted):
+    taken = {r['id'] for r in doc['skills']}
+    if wanted not in taken:
+        return wanted
+    for n in range(2, 100):
+        candidate = (wanted[:76] + '-' + str(n))
+        if candidate not in taken:
+            return candidate
+    raise core.HubError('Geen vrije naam voor deze skill.')
+
+
+def _existing(h, repo, path):
+    url = 'https://github.com/' + core.repo_name(repo)
+    return next((r for r in h.view()['skills'] if r.get('repo') == url and r.get('path') == path), None)
+
+
+def _same_name(h, skill_id):
+    """Another library skill that would be placed in the same folder, if any."""
+    records = h.view()['skills']
+    mine = next(r for r in records if r['id'] == skill_id)
+    name = mine.get('native_name') or (mine.get('candidate') or {}).get('native_name')
+    return next((r for r in records if r['id'] != skill_id and name and r.get('native_name') == name), None)
+
+
+def _placements(h):
+    """{app: {folder name: skill id}} for the folders AgentHub placed in the extra apps."""
+    doc = core.load(core.safe_path(h.root, PLACEMENTS), {})
+    return {a: dict(doc.get(a) or {}) for a in EXTRA}
+
+
+def _save_placements(h, doc):
+    core.save(core.safe_path(h.root, PLACEMENTS), {a: v for a, v in doc.items() if v})
+
+
+def _delete_folder(root, folder):
+    """Move one skill folder aside, then delete it (no links or mounts are followed)."""
+    if not folder.exists() and not folder.is_symlink():
+        return
+    core.require(folder.is_dir() and not folder.is_symlink() and folder.parent == root,
+                 'Deze skillmap kan niet worden vervangen.')
+    cli_reset._check(folder, [0], root.stat().st_dev)
+    trash = Path(tempfile.mkdtemp(prefix='.agenthub-remove-', dir=root.parent))
+    folder.rename(trash / folder.name)
+    cli_reset._discard(trash)
+
+
+def _write_folder(skills_root, folder, files, staging=None):
+    """Build the skill folder next to the app's skills folder, then move it in at once.
+
+    The app never sees a half-copied skill; like a plugin download, files are
+    written without a forced disk flush. staging: a private folder beside the
+    skills folder shared by several skills (made here when not given)."""
+    own = staging is None
+    if own:
+        staging = Path(tempfile.mkdtemp(prefix='.agenthub-new-', dir=skills_root.parent))
+    try:
+        target = staging / folder.name
+        core.write_tree(target, {rel: (data, 0o700 if executable else 0o600) for rel, (data, executable) in files.items()})
+        _delete_folder(skills_root, folder)
+        target.rename(folder)
+    finally:
+        if own:
+            shutil.rmtree(staging, ignore_errors=True)
+        elif (staging / folder.name).exists():
+            shutil.rmtree(staging / folder.name, ignore_errors=True)
+
+
+def _place_extra_many(h, wanted):
+    """Copy approved skills into Muse Code and Grok Build; remove them where no longer wanted.
+
+    wanted: {skill id: [extra apps]}. Returns {skill id: error} for skills that could not be placed."""
+    doc = _placements(h)
+    records = {r['id']: r for r in h.records()['skills']}
+    roots, errors, jobs, stagings = {}, {}, [], {}
+
+    def root(app):
+        if app not in roots:
+            roots[app] = desktop_skills.root_for(h, app)
+        return roots[app]
+
+    try:
+        for skill_id, agents in wanted.items():
+            record = records.get(skill_id)
+            try:
+                core.require(record is not None, 'Onbekende skill.')
+                files = None
+                for app in EXTRA:
+                    owned = [name for name, sid in doc[app].items() if sid == skill_id]
+                    if app not in agents and not owned:
+                        continue
+                    skills_root = root(app)
+                    for name in owned:
+                        if app not in agents or name != record.get('native_name'):
+                            _delete_folder(skills_root, skills_root / name)
+                            doc[app].pop(name)
+                    if app in agents:
+                        name = record['native_name']
+                        folder = skills_root / name
+                        core.require(doc[app].get(name) in (None, skill_id) and (doc[app].get(name) == skill_id or not folder.exists()),
+                                     'In ' + desktop_skills.PROFILES[app][0] + ' staat al een skill met de naam “' + name + '”.')
+                        if files is None:
+                            files = h.approved_files(record)
+                        skills_root.mkdir(parents=True, exist_ok=True)
+                        jobs.append((skill_id, app, name, skills_root, folder, files))
+            except (core.HubError, OSError, ValueError) as error:
+                errors[skill_id] = _reason(error)
+        # Every folder is built beside the skills folder and moved in at once; in parallel,
+        # with one private staging folder per skills folder.
+        todo = [j for j in jobs if j[0] not in errors]
+        for job in todo:
+            if job[3] not in stagings:
+                stagings[job[3]] = Path(tempfile.mkdtemp(prefix='.agenthub-new-', dir=job[3].parent))
+
+        def build(job):
+            skill_id, app, name, skills_root, folder, files = job
+            try:
+                _write_folder(skills_root, folder, files, stagings[skills_root])
+                return None
+            except (core.HubError, OSError, ValueError) as error:
+                return _reason(error)
+        for job, error in zip(todo, core.parallel(build, todo)):
+            if error is None:
+                doc[job[1]][job[2]] = job[0]
+            else:
+                errors[job[0]] = error
+    finally:
+        for staging in stagings.values():
+            shutil.rmtree(staging, ignore_errors=True)
+        _save_placements(h, doc)
+    return errors
+
+
+def _place_many(h, wanted):
+    """Place approved skills in exactly these apps: {skill id: [apps]}.
+
+    Codex, Claude Code and Antigravity get one transaction for all skills; if that
+    is refused, each skill is tried on its own so one problem does not block the rest.
+    Returns {skill id: error} for skills that could not be placed."""
+    errors = {}
+    items = [(sid, [a for a in apps if a in core.ADAPTERS]) for sid, apps in wanted.items()]
+
+    def run(selection):
+        tx = h.plan_skills(selection)
+        if tx['changes'] or tx['old'] != tx['new'] or any(m['before'] != m['after'] for m in tx['focused_skills']):
+            h.apply(tx, True)
+
+    extra = {sid: [a for a in apps if a in EXTRA] for sid, apps in wanted.items()}
+    try:
+        tx = h.plan_skills(items)
+    except (core.HubError, OSError, ValueError):
+        tx = None
+    if tx is not None:
+        # The plan is accepted: Muse Code and Grok Build get their copies at the same time.
+        import concurrent.futures
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as side:
+            copies = side.submit(_place_extra_many, h, extra)
+            try:
+                if tx['changes'] or tx['old'] != tx['new'] or any(m['before'] != m['after'] for m in tx['focused_skills']):
+                    h.apply(tx, True)
+            except (core.HubError, OSError, ValueError):
+                tx = None
+            errors.update(copies.result())
+        if tx is not None:
+            return errors
+        errors.clear()
+    # Something in the batch was refused: try each skill on its own so one problem does not block the rest.
+    for item in items:
+        try:
+            run([item])
+        except (core.HubError, OSError, ValueError) as error:
+            errors[item[0]] = _reason(error)
+    errors.update(_place_extra_many(h, {sid: apps for sid, apps in extra.items() if sid not in errors}))
+    return errors
+
+
+def _place(h, skill_id, agents):
+    """Install or move one approved skill to exactly these apps."""
+    errors = _place_many(h, {skill_id: list(agents)})
+    if errors:
+        raise core.HubError(errors[skill_id])
+
+
+def extra_installed(h):
+    """{skill id: [extra apps]} for the snapshot shown in the app."""
+    result = {}
+    for app, folders in _placements(h).items():
+        if not folders:
+            continue
+        try:
+            skills_root = desktop_skills.root_for(h, app)
+        except (core.HubError, OSError, ValueError):
+            continue
+        for name, sid in folders.items():
+            # A reset or a manual delete removes the folder; then it is no longer installed.
+            if (skills_root / name / 'SKILL.md').is_file():
+                result.setdefault(sid, []).append(app)
+    return result
+
+
+def _installed_agents(h, skill_id):
+    """The apps that have this skill, from the ledgers (cheap; no file is reread)."""
+    record = next((r for r in h.view()['skills'] if r['id'] == skill_id), None)
+    if record is None:
+        return []
+    ledger = core.load(h.ledger, {})
+    names = {record.get('native_name'), (record.get('previous_pin') or {}).get('native_name')} - {None}
+    core_apps = {a for a, (_, _, root) in core.ADAPTERS.items()
+                 if any(ledger.get(root + '/' + n + '/SKILL.md', {}).get('agent') == a for n in names)}
+    extra = set(extra_installed(h).get(skill_id, []))
+    return [a for a in APPS if a in core_apps | extra]
+
+
+def install(h, repo, modules, agents, replace=False, commit=None):
+    """Install the chosen skill folders of one repository into the chosen apps.
+
+    commit: the version the user was shown; installed from the download kept when the
+    page opened (no network needed). Without it, the newest version."""
+    core.require(isinstance(modules, list) and modules and len(modules) <= 2000
+                 and all(isinstance(m, str) for m in modules) and len(set(modules)) == len(modules),
+                 'Kies een of meer skills.')
+    core.require(agents, 'Kies minstens één AI-app.')
+    discovery = core.discover_repo(repo, commit) if commit else core.discover_repo(repo)
+    with core.batch_reads():
+        core.defer_writes(h.manifest)
+        return _install(h, discovery, modules, agents, replace)
+
+
+def _install(h, discovery, modules, agents, replace):
+    available = {m['path']: m for m in discovery['modules']}
+    results = []
+    ready, ready_names = {}, {}
+    try:
+        core.prefetch_skills('https://github.com/' + core.repo_name(discovery['repo']), discovery['commit'],
+                             [m for m in modules if m in available])
+    except (core.HubError, OSError, ValueError):
+        pass  # each skill then downloads on its own and reports its own problem
+    # 1. Download and check every chosen skill (one shared download of the repository).
+    for path in modules:
+        module = available.get(path)
+        if module is None:
+            results.append({'path': path, 'status': 'blocked',
+                            'reason': 'Deze skill staat niet (meer) in de repository.'})
+            continue
+        try:
+            record = _existing(h, discovery['repo'], path)
+            if record is None:
+                skill_id = _free_id(h.view(), module['id'])
+                registered = h.register_remote(skill_id, discovery['repo'], path, discovery['commit'],
+                                               module['blob'], list(core.ADAPTERS), _checked_tree=discovery)
+                core.require(registered['status'] != 'blocked', registered.get('reason') or 'Download geweigerd.')
+                skill_id = registered['id']
+            else:
+                skill_id = record['id']
+                if not record.get('candidate', record).get('digest'):
+                    # A library suggestion that was never downloaded: treat it like a new
+                    # GitHub install of the version that was just checked.
+                    doc = h.records()
+                    entry = h.entry(doc, skill_id)
+                    entry.update(online_import=True, category='custom', scope='task', candidate_source={'commit': discovery['commit'],
+                                                                       'skill_md_git_blob': module['blob']})
+                    core.save(h.manifest, doc)
+                    h.fetch(skill_id, discovery['commit'], _checked_tree=discovery)
+            record = h.entry(h.view(), skill_id)
+            native = record.get('native_name') or (record.get('candidate') or {}).get('native_name')
+            twin = next((rid for rid, n in ready_names.items() if n == native), None)
+            if twin is not None:
+                # Two skills chosen in this one click would land in the same folder.
+                results.append({'path': path, 'id': skill_id, 'status': 'conflict', 'other': twin,
+                                'other_repo': core.repo_name(discovery['repo']),
+                                'reason': 'Er staat al een andere skill met de naam “' + native + '”.'})
+                continue
+            other = _same_name(h, skill_id)
+            if other is not None:
+                if _installed_agents(h, other['id']) and not replace:
+                    results.append({'path': path, 'id': skill_id, 'status': 'conflict',
+                                    'other': other.get('title') or other['id'],
+                                    'other_repo': core.repo_name(other['repo']) if other.get('repo') else None,
+                                    'reason': 'Er staat al een andere skill met de naam “' + other['native_name'] + '”.'})
+                    continue
+                # Replace the other skill (or drop a leftover that was never installed).
+                if _installed_agents(h, other['id']): _place(h, other['id'], [])
+                h.configure(other['id'], remove=True)
+            if record['status'] != 'approved':
+                review = h.review_inventory(skill_id)
+                core.require(review['can_trust'], 'De download is niet compleet. Probeer het opnieuw.')
+                h.trust_online_pin(skill_id, review['digest'])
+            ready[skill_id] = sorted(set(_installed_agents(h, skill_id)) | set(agents), key=APPS.index)
+            ready_names[skill_id] = h.entry(h.view(), skill_id)['native_name']
+            results.append({'path': path, 'id': skill_id, 'status': 'installed'})
+        except (core.HubError, OSError, ValueError) as error:
+            results.append({'path': path, 'status': 'blocked', 'reason': _reason(error)})
+    # 2. Place all of them at once.
+    if ready:
+        errors = _place_many(h, ready)
+        for row in results:
+            if row.get('id') in errors and row['status'] == 'installed':
+                row.update(status='blocked', reason=errors[row['id']])
+    return {'repo': discovery['repo'], 'results': results,
+            'installed': sum(r['status'] == 'installed' for r in results)}
+
+
+def updates(h, agent=None):
+    """All installed GitHub skills with a newer upstream version; one lookup per repository."""
+    by_repo = {}
+    for record in h.records()['skills']:
+        if not (core.is_online(record) and record.get('repo') and record.get('path')):
+            continue
+        apps = _installed_agents(h, record['id'])
+        if apps and (agent is None or agent in apps):
+            by_repo.setdefault(record['repo'], []).append(record)
+    result, errors = [], []
+
+    def look(repo):
+        try:
+            return core.discover_repo(repo), None
+        except (core.HubError, OSError, ValueError) as error:
+            return None, str(error)[:200]
+    # Every repository is asked at the same time; each answer is one download, kept for updating.
+    repos = sorted(by_repo)
+    for repo, (remote, error) in zip(repos, core.parallel(look, repos)):
+        group = by_repo[repo]
+        if remote is None:
+            errors.append({'repo': core.repo_name(repo), 'reason': error})
+            continue
+        blobs = {m['path']: m['blob'] for m in remote['modules']}
+        for record in group:
+            current = ((record.get('provenance') or {}).get('security') or {}).get('blob')
+            latest = blobs.get(record['path'])
+            if latest and latest != current:
+                result.append({'id': record['id'], 'repo': remote['repo'], 'commit': remote['commit']})
+    return {'updates': result, 'errors': errors, 'checked': sum(len(g) for g in by_repo.values())}
+
+
+def update(h, skill_id):
+    """Download, check and place the newest version, for the apps that already have it."""
+    result = update_many(h, [skill_id])
+    if result['failed']:
+        raise core.HubError(result['failed'][0]['reason'])
+    return {'id': skill_id, 'updated': skill_id in result['updated']}
+
+
+def update_many(h, skill_ids, commits=None):
+    """Update several skills at once: one lookup and one download per repository,
+    and one change that places every new version in all apps that have it.
+
+    commits: {repository: commit} as the update check found them; that download was
+    kept, so updating to exactly that version needs no network."""
+    wanted = {core.repo_name(k).casefold(): v for k, v in (commits or {}).items()}
+    core.require(isinstance(skill_ids, list) and 0 < len(skill_ids) <= 1000
+                 and all(isinstance(x, str) for x in skill_ids), 'Kies een of meer skills.')
+    by_repo, failed, updated = {}, [], []
+    for skill_id in dict.fromkeys(skill_ids):
+        try:
+            record = h.entry(h.view(), skill_id)
+            core.require(core.is_online(record) and record.get('repo') and record.get('path'),
+                         'Alleen skills van GitHub kunnen worden bijgewerkt.')
+            by_repo.setdefault(record['repo'], []).append(skill_id)
+        except (core.HubError, OSError, ValueError) as error:
+            failed.append({'id': skill_id, 'reason': _reason(error)})
+    for repo, group in by_repo.items():
+        try:
+            commit = wanted.get(core.repo_name(repo).casefold())
+            remote = core.discover_repo(repo, commit) if commit else core.discover_repo(repo)
+        except (core.HubError, OSError, ValueError) as error:
+            failed += [{'id': x, 'reason': _reason(error)} for x in group]
+            continue
+        with core.batch_reads():
+            core.defer_writes(h.manifest)
+            _update_repo(h, remote, group, updated, failed)
+    return {'updated': updated, 'failed': failed}
+
+
+def _update_repo(h, remote, group, updated, failed):
+    modules = {m['path']: m for m in remote['modules']}
+    changed = []
+    for skill_id in group:
+        record = h.entry(h.view(), skill_id)
+        module = modules.get(record['path'])
+        if module is None:
+            failed.append({'id': skill_id, 'reason': 'Deze skill staat niet meer in de repository.'})
+        elif module['blob'] != ((record.get('provenance') or {}).get('security') or {}).get('blob'):
+            changed.append((skill_id, record['path']))
+    if not changed:
+        return
+    try:
+        core.prefetch_skills('https://github.com/' + core.repo_name(remote['repo']), remote['commit'],
+                             [path for _, path in changed])
+    except (core.HubError, OSError, ValueError):
+        pass  # each skill then downloads on its own and reports its own problem
+    ready = {}
+    for skill_id, _ in changed:
+        try:
+            agents = _installed_agents(h, skill_id)
+            h.fetch(skill_id, remote['commit'], _checked_tree=remote)
+            candidate = h.entry(h.view(), skill_id)
+            candidate = candidate.get('candidate', candidate)
+            review = h.review_inventory(skill_id)
+            core.require(review['can_trust'] and review['digest'] == candidate['digest'],
+                         'De nieuwe versie kon niet compleet worden gedownload. Probeer het opnieuw.')
+            h.trust_online_pin(skill_id, candidate['digest'])
+            if agents:
+                ready[skill_id] = agents
+            else:
+                updated.append(skill_id)
+        except (core.HubError, OSError, ValueError) as error:
+            failed.append({'id': skill_id, 'reason': _reason(error)})
+    errors = _place_many(h, ready) if ready else {}
+    for skill_id in ready:
+        if skill_id in errors:
+            failed.append({'id': skill_id, 'reason': errors[skill_id]})
+        else:
+            updated.append(skill_id)
+
+
+def remove(h, skill_id, agent):
+    """Remove one skill from one app; other apps keep it."""
+    core.require(agent in APPS, 'Onbekende AI-app.')
+    agents = [a for a in _installed_agents(h, skill_id) if a != agent]
+    _place(h, skill_id, agents)
+    return {'id': skill_id, 'agents': agents}
+
+
+
+def remove_local(h, agent, name):
+    """Remove one skill folder that AgentHub did not install, from one app.
+
+    Only a direct child of the app's own skills folder, without links, mounts
+    or special files. The folder is moved aside first and then deleted.
+    """
+    core.require(agent in APPS, 'Onbekende AI-app.')
+    core.require(isinstance(name, str) and desktop_skills.SLUG.fullmatch(name) is not None, 'Onbekende skill.')
+    root = desktop_skills.root_for(h, agent)
+    folder = root / name
+    core.require(folder.is_dir() and not folder.is_symlink() and (folder / 'SKILL.md').is_file(),
+                 'Deze skill bestaat niet (meer).')
+    try:
+        rel = folder.relative_to(h.home).as_posix()
+    except ValueError:
+        rel = None
+    ledger = core.load(h.ledger, {})
+    core.require((rel is None or not any(key.startswith(rel + '/') for key in ledger))
+                 and name not in _placements(h).get(agent, {}),
+                 'AgentHub heeft deze skill geïnstalleerd; vernieuw het overzicht en probeer opnieuw.')
+    cli_reset._check(folder, [0], root.stat().st_dev)
+    trash = Path(tempfile.mkdtemp(prefix='.agenthub-remove-', dir=root.parent))
+    folder.rename(trash / name)
+    leftover = cli_reset._discard(trash)
+    return {'agent': agent, 'name': name, 'leftover': leftover}
