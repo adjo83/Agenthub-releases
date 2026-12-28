@@ -1,0 +1,147 @@
+"""Where each AI app keeps its files, decided the way the app decides it itself.
+
+No app keeps folders per account: only a few settings (environment variables) move
+an app's folder; without them the app uses its default folder in the home folder.
+Code elsewhere names paths as they are by default ('.claude/CLAUDE.md'); this module
+turns such a path into the folder the app really reads. A login never plays a part.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import stat
+
+import install as core
+
+# Default folder -> (setting, what to add to it, required last part). Longest first.
+_MOVES = (
+    ('.local/share/muse/sessions', None),  # handled in _muse_sessions
+    ('.local/share/muse', ('XDG_DATA_HOME', 'muse')),
+    ('.config/muse', ('XDG_CONFIG_HOME', 'muse')),
+    ('.claude', ('CLAUDE_CONFIG_DIR', None)),
+    ('.codex', ('CODEX_HOME', None)),
+    ('.grok', ('GROK_HOME', None)),
+)
+
+
+def env(h):
+    """The settings that count for this home folder.
+
+    The app's settings only describe the real home folder; a test hub passes its own."""
+    own = getattr(h, 'env', None)
+    if own is not None:
+        return own
+    try:
+        real = h.home == Path.home().resolve()
+    except (OSError, RuntimeError):
+        real = False
+    return os.environ if real else {}
+
+
+def _same(a, b):
+    return os.path.normcase(os.path.normpath(str(a))) == os.path.normcase(os.path.normpath(str(b)))
+
+
+def _is_default(p, default):
+    if _same(p, default):
+        return True
+    try:  # The default folder named through a link (/home -> /var/home, a junction) is the default.
+        return p.exists() and default.exists() and os.path.samefile(p, default)
+    except OSError:
+        return False
+
+
+def _folder(value, name, default):
+    """A setting's folder, or None when it names the default folder.
+
+    Absolute, and never through a link or junction (as core.safe_path)."""
+    p = Path(os.path.expanduser(value))
+    core.require(p.is_absolute(), f'{name} moet een volledig pad zijn: {value}')
+    p = Path(os.path.normpath(str(p)))
+    if _is_default(p, default):
+        return None
+    for part in (p, *p.parents):
+        try:
+            info = os.lstat(part)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            raise core.HubError(f'De map uit {name} is niet bereikbaar: {value}')
+        core.require(not stat.S_ISLNK(info.st_mode)
+                     and not (part != Path(part.anchor) and getattr(info, 'st_file_attributes', 0) & 0x400),
+                     f'De map uit {name} loopt via een koppeling; AgentHub wijzigt die niet: {value}')
+        if part == p:
+            core.require(stat.S_ISDIR(info.st_mode), f'{name} wijst niet naar een map: {value}')
+    return p
+
+
+def _muse_sessions(h, settings):
+    own = settings.get('MUSE_SESSIONS_DIR')
+    if own:
+        folder = _folder(own, 'MUSE_SESSIONS_DIR', h.home / '.local/share/muse/sessions')
+        core.require(folder is None or folder.name == 'sessions',
+                     'MUSE_SESSIONS_DIR moet eindigen op een map met de naam sessions.')
+        return folder
+    data = settings.get('XDG_DATA_HOME')
+    if data:
+        folder = _folder(data, 'XDG_DATA_HOME', h.home / '.local/share')
+        return folder / 'muse' / 'sessions' if folder else None
+    return None
+
+
+def _base(h, prefix, settings):
+    """The real folder for a default folder, or None when the default counts."""
+    if prefix == '.local/share/muse/sessions':
+        folder = _muse_sessions(h, settings)
+    else:
+        name, extra = dict(_MOVES)[prefix]
+        value = settings.get(name)
+        if not value:
+            return None
+        folder = _folder(value, name, h.home / (prefix[:-len(extra) - 1] if extra else prefix))
+        folder = folder / extra if folder and extra else folder
+    if folder is None or _same(folder, h.home / prefix):
+        return None
+    # A reset empties named folders in it: never the home folder, a folder above it or a drive.
+    home = os.path.normcase(os.path.normpath(str(h.home)))
+    mine = os.path.normcase(str(folder))
+    core.require(folder != Path(folder.anchor) and home != mine and not home.startswith(mine.rstrip(os.sep) + os.sep),
+                 f'De map voor {prefix[1:]} mag niet je thuismap, een map daarboven of een schijf zijn: {folder}')
+    return folder
+
+
+def locate(h, rel):
+    """(base folder, path inside it); the path is None when rel is the base folder itself."""
+    core.safe_relative(rel)
+    settings = env(h)
+    for prefix, _ in _MOVES:
+        if rel == prefix or rel.startswith(prefix + '/'):
+            folder = _base(h, prefix, settings)
+            if folder is not None:
+                return folder, rel[len(prefix) + 1:] or None
+            break
+    return h.home, rel
+
+
+def path(h, rel):
+    base, rest = locate(h, rel)
+    return core.safe_path(base, rest) if rest else base
+
+
+def shown(h, rel):
+    """How a path is named for the user: ~/... in the home folder, else the full path."""
+    base, rest = locate(h, rel)
+    if base == h.home:
+        return '~/' + rel
+    return str(base.joinpath(*rest.split('/'))) if rest else str(base)
+
+
+def moved(h):
+    """Default folder -> real folder, only where a setting moves it."""
+    settings = env(h)
+    out = {}
+    for prefix, _ in _MOVES:
+        folder = _base(h, prefix, settings)
+        if folder is not None:
+            out[prefix] = str(folder)
+    return out

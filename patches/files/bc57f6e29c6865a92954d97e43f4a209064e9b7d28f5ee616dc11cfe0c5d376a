@@ -1,0 +1,287 @@
+"""The plugins of Codex, read from its own files; Codex itself is never started.
+
+Codex keeps a plugin in two places (openai/codex, codex-rs/core-plugins): the table
+[plugins."NAME@MARKET"] in config.toml, and its files in plugins/cache/MARKET/NAME/VERSION. Three kinds:
+- bundled: OpenAI ships them with the Codex app. They belong to the program; a reset leaves them.
+- account: installed in the ChatGPT account, with a receipt in the cache folder. Codex downloads them
+  again when it starts signed in, so removing them here would not last. AgentHub never changes the account.
+  Codex ignores "enabled = false" on such a plugin alone. With [plugins._default] enabled = false they are
+  all off, except those with "enabled = true" of their own (seen in Codex 0.172.0, 28 December 2026).
+- own: everything else. Only these can go with a reset, and only when the user chooses so.
+"""
+from __future__ import annotations
+
+import json
+import re
+import tomllib
+
+import app_homes
+import install as core
+import provider_help
+
+CONFIG = '.codex/config.toml'
+CACHE = '.codex/plugins/cache'
+DATA = '.codex/plugins/data'
+CLONES = '.codex/.tmp/marketplaces'
+RECEIPT = '.codex-remote-plugin-install.json'
+BUNDLED = frozenset({'openai-bundled', 'openai-bundled-alpha', 'openai-primary-runtime'})
+ACCOUNT = frozenset({'openai-curated-remote', 'created-by-me-remote', 'workspace-directory', 'workspace-shared-with-me',
+                     'workspace-shared-with-me-private', 'workspace-shared-with-me-unlisted'})
+LABEL = 'Eigen plugins en marktplaatsen'
+ACCOUNT_LABEL = 'Plugins uit je ChatGPT-account'
+_DEFAULT = '_default'
+_ENABLED = re.compile(r'(\s*enabled\s*=\s*)(true|false)\b')
+_UNSAFE = 'AgentHub kan config.toml van Codex niet veilig aanpassen.'
+_NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\Z')
+_TITLE = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9 ._+-]{0,63}\Z')
+_LIMIT = 2 * 1024 * 1024
+_MANIFEST_LIMIT = 256 * 1024
+_MAX = 1000
+
+
+def _config(h):
+    """(bytes, document) of config.toml; a missing file is an empty document."""
+    path = app_homes.path(h, CONFIG)
+    core.require(not path.exists() or path.is_file() and path.stat().st_size <= _LIMIT,
+                 'config.toml van Codex kan niet worden gelezen.')
+    raw = core.read_file(path)
+    if raw is None:
+        return b'', {}
+    try:
+        doc = tomllib.loads(raw.decode('utf-8'))
+    except (ValueError, UnicodeError, RecursionError):
+        raise core.HubError('config.toml van Codex is geen geldige TOML.') from None
+    core.require(all(isinstance(doc.get(k, {}), dict) for k in ('plugins', 'marketplaces')),
+                 'config.toml van Codex heeft een onbekende vorm.')
+    return raw, doc
+
+
+def _split(key):
+    name, at, market = key.partition('@')
+    return (name, market) if at and _NAME.match(name) and _NAME.match(market) else None
+
+
+def _folders(path):
+    try:
+        return sorted(p for p in path.iterdir() if _NAME.match(p.name) and p.is_dir() and not p.is_symlink())
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+
+
+def _cached(h):
+    """(plugin, market) -> its cache folder, for every plugin with files."""
+    found = {}
+    for market in _folders(app_homes.path(h, CACHE)):
+        for plugin in _folders(market):
+            core.require(len(found) < _MAX, 'Te veel plugins in Codex.')
+            found[plugin.name, market.name] = plugin
+    return found
+
+
+def _kinds(cached):
+    """market -> 'builtin', 'account' or 'own'. Names compare as Windows compares folders."""
+    receipts = {market.casefold() for (_, market), folder in cached.items() if (folder / RECEIPT).exists()}
+
+    def kind(market):
+        name = market.casefold()
+        return 'builtin' if name in BUNDLED else 'account' if name in ACCOUNT or name in receipts else 'own'
+    return kind
+
+
+def _details(folder):
+    """(version, title) of the newest cached version; anything odd is left out."""
+    versions = [p for p in _folders(folder)] if folder else []
+    if not versions:
+        return '', ''
+    newest = max(versions, key=lambda p: p.stat().st_mtime_ns)
+    for name in ('.codex-plugin/plugin.json', 'plugin.json'):
+        path = newest / name
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > _MANIFEST_LIMIT:
+                continue
+            doc = json.loads(path.read_bytes())
+            title = doc['interface']['displayName']
+            return newest.name, title if _TITLE.match(title) else ''
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            continue
+    return newest.name, ''
+
+
+def inventory(h):
+    """What the app shows. Never paths, account ids or settings of a plugin."""
+    _, doc = _config(h)
+    cached = _cached(h)
+    kind = _kinds(cached)
+    config = {pair: value for key, value in doc.get('plugins', {}).items() if (pair := _split(key))}
+    # Codex loads its own and the account's plugins by their files, the user's by config.toml.
+    keys = {k for k in config if kind(k[1]) != 'account'} | {k for k in cached if kind(k[1]) != 'own'}
+    markets = doc.get('marketplaces', {})
+    rows = []
+    for name, market in sorted(keys, key=lambda k: (k[0].casefold(), k[1].casefold())):
+        entry = config.get((name, market))
+        version, title = _details(cached.get((name, market)))
+        source = markets.get(market)
+        repo = provider_help.repo_of(source.get('source')) if isinstance(source, dict) else ''
+        rows.append({'name': f'{name}@{market}', 'scope': 'user', 'version': version, 'source': '', 'origin': kind(market),
+                     'enabled': _account_on(doc, f'{name}@{market}') if kind(market) == 'account'
+                     else not (isinstance(entry, dict) and entry.get('enabled') is False), 'can_remove': False}
+                    | ({'can_switch': True} if kind(market) == 'account' else {}) | ({'title': title} if title else {}) | ({'repo': repo} if repo else {}))
+    return {'plugins': rows}
+
+
+def _entry(doc, key):
+    entry = doc.get('plugins', {}).get(key)
+    return entry if isinstance(entry, dict) else {}
+
+
+def _account_on(doc, key):
+    return _entry(doc, _DEFAULT).get('enabled') is not False or _entry(doc, key).get('enabled') is True
+
+
+def account(h):
+    """(config.toml, {plugin from the account: its title}, those that are on)."""
+    raw, doc = _config(h)
+    cached = _cached(h)
+    kind = _kinds(cached)
+    found = {f'{name}@{market}': _details(folder)[1] or name for (name, market), folder in cached.items() if kind(market) == 'account'}
+    return raw, found, {key for key in found if _account_on(doc, key)}
+
+
+def all_off(raw, keys):
+    """config.toml with these account plugins off."""
+    for key in sorted(keys):
+        if _entry(tomllib.loads(raw.decode('utf-8')), key).get('enabled') is True:
+            raw = _enabled(raw, key, False)
+    return _enabled(raw, _DEFAULT, False)
+
+
+def switch(h, key, on):
+    """One account plugin on or off on this computer; the others stay as they are."""
+    raw, found, now_on = account(h)
+    core.require(key in found, 'Deze plugin hoort niet bij je ChatGPT-account op deze computer.')
+    want = now_on | {key} if on else now_on - {key}
+    if want == now_on:
+        return
+    new = raw if want == set(found) else _enabled(raw, _DEFAULT, False)
+    for other in sorted(found):
+        if other in want or _entry(tomllib.loads(new.decode('utf-8')), other).get('enabled') is True:
+            new = _enabled(new, other, other in want)
+    if want == set(found):  # All on: a new plugin from the account comes in as before.
+        only = _entry(tomllib.loads(new.decode('utf-8')), _DEFAULT) == {'enabled': False}
+        new = without(new, [_DEFAULT], []) if only else _enabled(new, _DEFAULT, True)
+    core.atomic(app_homes.path(h, CONFIG), new)
+
+
+def _enabled(raw, key, on):
+    """config.toml with "enabled" of this one plugin table set; every other line stays as it is.
+
+    The result is read again and must say exactly the same plus this; otherwise nothing changes."""
+    text = raw.decode('utf-8')
+    want = tomllib.loads(text)
+    end = '\r\n' if '\r\n' in text else '\n'
+    value = 'true' if on else 'false'
+    lines, texts = text.split('\n'), '"""' in text or "'''" in text
+    heads = [(at, tuple(head)) for at, line in enumerate(lines) if (head := _header(lines, at, texts)) is not None]
+    here = next((n for n, (_, head) in enumerate(heads) if head == ('plugins', key)), None)
+    if here is None:
+        name = key if key == _DEFAULT else f'"{key}"'
+        text = text + ('' if not text or text.endswith('\n') else end) + (end if text else '') + f'[plugins.{name}]{end}enabled = {value}{end}'
+    else:
+        first = heads[here][0]
+        last = heads[here + 1][0] if here + 1 < len(heads) else len(lines)
+        at = next((n for n in range(first + 1, last) if _ENABLED.match(lines[n])), None)
+        if at is None:
+            lines.insert(first + 1, f'enabled = {value}' + ('\r' if end == '\r\n' else ''))
+        else:
+            lines[at] = _ENABLED.sub(lambda m: m[1] + value, lines[at], count=1)
+        text = '\n'.join(lines)
+    try:
+        want.setdefault('plugins', {}).setdefault(key, {})['enabled'] = on
+        same = tomllib.loads(text) == want
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        same = False
+    core.require(same, _UNSAFE)
+    return text.encode('utf-8')
+
+
+def reset_choice(h):
+    """The user's own plugins and marketplaces, for the choice at a reset: (names, markets, items).
+
+    items as cli_reset uses them: (path, new content or None to remove it, label)."""
+    raw, doc = _config(h)
+    cached = _cached(h)
+    kind = _kinds(cached)
+    plugins = [key for key in doc.get('plugins', {}) if (pair := _split(key)) and kind(pair[1]) == 'own']
+    markets = [m for m in doc.get('marketplaces', {}) if _NAME.match(m) and kind(m) == 'own']
+    if not plugins and not markets:
+        return [], [], []  # Codex does not read files that config.toml does not name.
+    folders = {m for m in {key.partition('@')[2] for key in plugins} | set(markets) | {m for _, m in cached} if kind(m) == 'own'}
+    places = [f'{CACHE}/{m}' for m in sorted(folders)] + [f'{CLONES}/{m}' for m in sorted(folders)]
+    places += [f'{DATA}/' + key.replace('@', '-') for key in sorted(plugins)]
+    items = [(rel, None, LABEL) for rel in places if app_homes.path(h, rel).exists()]
+    items.append((CONFIG, without(raw, plugins, markets), LABEL))
+    return sorted(plugins), sorted(markets), items
+
+
+def _header(lines, at, texts):
+    """The keys the table header on this line names, or None when it is not a header."""
+    if not lines[at].lstrip().startswith('['):
+        return None
+    try:
+        node = tomllib.loads(lines[at] + '\n')
+        if texts:  # Inside a text of several lines, what comes before is not complete.
+            tomllib.loads('\n'.join(lines[:at]) + '\n')
+    except (ValueError, RecursionError):
+        return None
+    keys = []
+    while node:
+        if isinstance(node, list):
+            node = node[0]
+            continue
+        key, node = next(iter(node.items()))
+        keys.append(key)
+    return keys
+
+
+def without(raw, plugins, markets):
+    """config.toml without these tables; every other line stays as it is, comments included.
+
+    The result is read again and must say exactly the same minus those tables; otherwise nothing changes."""
+    gone = {('plugins', p) for p in plugins} | {('marketplaces', m) for m in markets}
+    out, dropped = [], None
+    text = raw.decode('utf-8')
+    lines, texts = text.split('\n'), '"""' in text or "'''" in text
+    for at, line in enumerate(lines):
+        header = _header(lines, at, texts)
+        if header is not None:
+            if dropped is not None:
+                out += _comments(dropped)  # A comment above the next table belongs to that table.
+            dropped = [] if tuple(header[:2]) in gone else None
+        (out if dropped is None else dropped).append(line)
+    if dropped is not None:
+        out += _comments(dropped) or ['']
+    data = '\n'.join(out).encode('utf-8')
+    want = tomllib.loads(text)
+    for table, key in gone:
+        want.get(table, {}).pop(key, None)
+    try:
+        same = _filled(tomllib.loads(data.decode('utf-8'))) == _filled(want)
+    except (ValueError, RecursionError):
+        same = False
+    core.require(same, 'AgentHub kan config.toml van Codex niet veilig aanpassen. Verwijder je plugins in Codex zelf.')
+    return data
+
+
+def _comments(lines):
+    """The comment lines that close a removed table, from the first one after its last setting."""
+    at = len(lines)
+    while at > 1 and (not lines[at - 1].strip() or lines[at - 1].lstrip().startswith('#')):
+        at -= 1
+    tail = lines[at:]
+    while tail and not tail[0].strip():
+        tail.pop(0)
+    return tail
+
+
+def _filled(doc):
+    return {k: v for k, v in doc.items() if v != {} or k not in ('plugins', 'marketplaces')}
