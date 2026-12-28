@@ -157,36 +157,36 @@
    "sha256": "2b5bedcf2f7a801f637686f3583bd1fdfe987e6eda47c983e2eb34faf3a59b31",
    "size": 20539
   },
-  "ui/assets/Discover-FjWbb-0z.js": {
-   "sha256": "177b30620ac9a87877e5c2a529d27f4a50bc408d6bc233f786e09d17063efad4",
+  "ui/assets/Discover-qsiNUYJv.js": {
+   "sha256": "fc4ce1d399d02e8ba2ca2fd0459f8bf7b1d6058e5c570d8718ca765194f5ed5e",
    "size": 42118
   },
-  "ui/assets/RoutingPage-D7qZSprS.js": {
-   "sha256": "e2e7ae9c8d8524c130931d7a4befd0d21ca2bb0a3856a038db404916f60a441f",
+  "ui/assets/RoutingPage-Dc-K35DP.js": {
+   "sha256": "5c6a3419163dd511b0615dbe1d52330162c6a7906d3a435dde19637183f20982",
    "size": 8912
   },
-  "ui/assets/Settings-CcxD4s3y.js": {
-   "sha256": "48df3d65c6b5a16b89c8530e65ed79ca60c7be463a629fe84b566276aa45aa3e",
-   "size": 22890
+  "ui/assets/Settings-BGBg0PL3.js": {
+   "sha256": "27fdbf5ac50ba93e25b5c33eed602b6f5cf95fa28c4e247643aad8883237a5ee",
+   "size": 24215
   },
-  "ui/assets/UsagePage-DSbVUoSG.js": {
-   "sha256": "c9f222fce2cb54b2a7b9769ec11433ddfe4023cf92dcd6fc30bf21b1ef273e62",
+  "ui/assets/UsagePage-CvHGN_X5.js": {
+   "sha256": "7519ce6365aa67b0808a1318f4b8f96953085871088b39ff3fecc4ab62db77db",
    "size": 11953
   },
-  "ui/assets/index-ByZD5Gz0.css": {
-   "sha256": "a4a603dbd562e4999fd8e8a7bc9d7e362869cf0e78d4599932e0f5b4cd0f8c5c",
-   "size": 64336
+  "ui/assets/index-BWZMb1M3.js": {
+   "sha256": "3791e6060d6c78cdac9d8285a6cd062df2e67f1d71ca7adde4d9ed534e614c66",
+   "size": 407943
   },
-  "ui/assets/index-DnZZ2yqV.js": {
-   "sha256": "850023311ff4085be0cca5fbddf5980ff4b5d1708846a6410641126e830ab907",
-   "size": 404726
+  "ui/assets/index-DMKUHDwH.css": {
+   "sha256": "2876c3a74ac94b24f97575463f3f5c726eebe54f14070d127c2c32b006580f94",
+   "size": 64521
   },
-  "ui/assets/switch-BV4uGcyL.js": {
-   "sha256": "c23bc3c632f2865fc6966bca50f4c3bdf1776370797cf8f41a38f1eafcc4cf10",
+  "ui/assets/switch-C9bUbwB3.js": {
+   "sha256": "981be49fefbfe5d02635e74b8d35e7f71093baebb6553855d709432dcbac50aa",
    "size": 4366
   },
   "ui/index.html": {
-   "sha256": "360b6a4847c2bbf4077455769a9d9d1fdbff45451ace1d265cc5acf07cf5e85e",
+   "sha256": "d15d4d79f2e5a8423e1a7faff7b748dd4b66965bb7acc846f5cd967c658fde57",
    "size": 479
   },
   "ui/logo.png": {
@@ -223,6 +223,6 @@
   }
  },
  "native": "ce787712fe270437",
- "notes": "Nieuwe indeling voor de pc met een zijbalk, de maker op GitHub bij elke skill, licht, donker en zes thema's, automatische routering per AI-app, en een snellere app",
- "patch": 1
+ "notes": "- Updates downloaden nu echt vanzelf op de achtergrond, met een voortgangsbalk\n- Gaat er iets mis, dan probeert AgentHub het vanzelf opnieuw; Probeer opnieuw werkt altijd direct\n- Na het bijwerken zie je wat er nieuw is, en getypte tekst gaat niet verloren",
+ "patch": 2
 }
