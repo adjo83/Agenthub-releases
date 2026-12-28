@@ -14,20 +14,20 @@
    "size": 5458
   },
   "engine/bridge.py": {
-   "sha256": "8437aa804d22326253ff0ad1925fce21d6859227efc9ac7a109c1823fc5f0b11",
-   "size": 25510
+   "sha256": "e52f12095f68c30f4c22d80c6362462281a58bd0146e64b89f2cf1194c8bd38a",
+   "size": 25682
   },
   "engine/claude_plugins.py": {
-   "sha256": "54da102074d16cf969e03c43153160b99a87d808a28bd16934050f67beba2a68",
-   "size": 4831
+   "sha256": "cb864b3b05b5a4ea3fe7775dac4de87a81e85aef776b89a4e7a306187f8b57d7",
+   "size": 5114
   },
   "engine/cli_reinstall.py": {
    "sha256": "ee164189b27782f256225f7286669a5debc029317ff25d3d9a68672e152a7f09",
    "size": 26796
   },
   "engine/cli_reset.py": {
-   "sha256": "5abe5e93673120524f5e63756e09b44dfec8dec6e1c1ad7bb2ca4ba21915a5d6",
-   "size": 21806
+   "sha256": "7113a16ab3b2491356d333251d506bc3456446269a924d7eb884098d2325015e",
+   "size": 21822
   },
   "engine/codex_plugins.py": {
    "sha256": "b0ef914a8594a9521a303143294bcb0bcb9b7383edc136af2119b49984554e6b",
@@ -165,32 +165,32 @@
    "sha256": "2b5bedcf2f7a801f637686f3583bd1fdfe987e6eda47c983e2eb34faf3a59b31",
    "size": 20539
   },
-  "ui/assets/Discover-Cx3zIugV.js": {
-   "sha256": "c2f41cdedb481a2e3a300cb1372ba9c6a17f080ce10025c06f39636b1a2e4089",
-   "size": 42115
+  "ui/assets/Discover-DHaFbtNC.js": {
+   "sha256": "0ee7a2870c4d7076d5f1b6a21da1ec7732c27da2402e21909b4bc64500130414",
+   "size": 42114
   },
-  "ui/assets/RoutingPage-BjClY5D_.js": {
-   "sha256": "2f5e5425b2aea4db5cc8b0b947946f872bee508c64e991866e5beecdd8645801",
+  "ui/assets/RoutingPage-CmlvE-5m.js": {
+   "sha256": "254f7792e67ea364b3bad20e7d7e26bc6c5d4abd473263ae9c30da6632daaea5",
    "size": 8878
   },
-  "ui/assets/Settings-Dm83eQGx.js": {
-   "sha256": "bcd13f85f06cfb222d215f6d6fc7ced45564587535a4e39dd937baa9480035c6",
-   "size": 26693
+  "ui/assets/Settings-B1izlhOB.js": {
+   "sha256": "adf556c866c7adf03d8f736be36e4b905ec6ee1df051a14bb43d15978e8b21bd",
+   "size": 26436
   },
-  "ui/assets/UsagePage-BiNlX02U.js": {
-   "sha256": "ee1eac7ee3914b935b5b3861182eabd8aad247bc88350eca0e6ea4ec43baa2be",
-   "size": 11948
+  "ui/assets/UsagePage-CoeYpSc1.js": {
+   "sha256": "ba61f17bbaa3cc76069fecc90b62aaa37475973cdd426302dede471ae43ba8b3",
+   "size": 11953
   },
-  "ui/assets/index-KeoXBs8H.js": {
-   "sha256": "35a8e1a13e8477a3c7a0459eac4d3327005d6e05232dcc66e6f3dbff6728689b",
-   "size": 412442
+  "ui/assets/index-DWEYPrcP.js": {
+   "sha256": "016918cf0bd6887d862ed20da7584926c13193485a0b1e08b27da13594fc2b58",
+   "size": 412815
   },
   "ui/assets/index-eW1HWDrI.css": {
    "sha256": "323591c8996279cc896e05e6db1b3bebee3656e1ea44ca4b24f9b4257b3ed21e",
    "size": 64477
   },
   "ui/index.html": {
-   "sha256": "a15635115039550a068caa919d2c01e69223aeb26e2c981f133e93f6d9051267",
+   "sha256": "db45daa5ec9ec5bfd5eeaa345e3c930093dc998ed19029c484e2a673755eb3df",
    "size": 479
   },
   "ui/logo.png": {
@@ -227,6 +227,6 @@
   }
  },
  "native": "5a54b557f41ec05d",
- "notes": "Een reset laat basisplugins, ingebouwde skills en alle koppelingen (MCP) nu met rust, ook als een plugin zo'n koppeling levert. Plugins uit je ChatGPT-account blijven zoals ze zijn.",
- "patch": 3
+ "notes": "Geen schakelaars meer voor Claude-plugins: na een reset zijn ze weg uit AgentHub, en een plugin die er nog is verwijder je met een knop. In je claude.ai-account verandert niets.",
+ "patch": 4
 }

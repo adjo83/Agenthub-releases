@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""Private JSON IPC for the Tauri desktop. No arbitrary command execution."""
+from __future__ import annotations
+import contextlib, io, json, os, shutil, sys, tempfile, threading
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+import install as core
+import claude_plugins
+import cli_reset
+import codex_plugins
+import cli_reinstall
+import plugin_install
+import skill_store
+import desktop_policy
+import desktop_skills
+import provider_connections
+import provider_icons
+import provider_help
+import provider_plugin_inventory
+import local_usage
+import routing
+import jetbrains_acp
+
+SEED=Path(__file__).resolve().parent
+AGENTS=list(core.ADAPTERS)
+INSTRUCTIONS=['common',*AGENTS]
+SEED_ITEMS=['install.py','search_facets.json','config.json','manifest.json','instructions','README.md']
+
+def check_workspace(p, validate_config=True):
+    p=Path(p).expanduser()
+    core.require(p.is_absolute(),'Gebruik een absoluut mappad.')
+    p=p.resolve(strict=True)
+    core.validate_prompt_path(p)
+    core.require(p.is_dir() and p!=Path(p.anchor) and p!=Path.home().resolve(),'Kies een afzonderlijke AgentHub-map.')
+    # Recovery/reset uses only the existing ledger, even if editable catalog data is damaged.
+    if validate_config:
+        for name in ['config.json','manifest.json','install.py','instructions','library']:
+            core.require(core.safe_path(p,name).exists(),f'Geen volledige AgentHub-werkmap: {name} ontbreekt.')
+        for key in INSTRUCTIONS: core.require(core.safe_path(p,'instructions/'+key+'.md').is_file(),f'Instructiebestand ontbreekt: {key}')
+        core.require(core.load(p/'config.json').get('schema')==1 and core.load(p/'manifest.json').get('schema')==1,'Onbekende AgentHub-versie.')
+    else: core.require(core.safe_path(p,'state').is_dir() or core.safe_path(p,'install.py').is_file(),'Geen bestaande AgentHub-werkmap.')
+    return p
+
+def copy_seed(dest):
+    for name in SEED_ITEMS:
+        src=SEED/name; target=dest/name
+        if src.is_dir(): shutil.copytree(src,target)
+        else: shutil.copy2(src,target)
+    # Downloaded skill versions are kept here; a new workspace starts empty.
+    (dest/'library').mkdir()
+
+def workspace_record(data):
+    return core.load(core.safe_path(data,'workspace.json'),{})
+
+@contextlib.contextmanager
+def bridge_workspace_lock(data):
+    # The bridge's gate orders requests from one app process; the file gate
+    # also covers other desktop instances selecting/resetting this same appdata.
+    data.mkdir(parents=True,exist_ok=True)
+    with core.file_lock(core.safe_path(data,'workspace.lock'),'Andere werkruimtebewerking actief'): yield
+
+def workspace(data, validate_config=True):
+    data.mkdir(parents=True,exist_ok=True)
+    pointer=core.safe_path(data,'workspace.json')
+    if pointer.exists(): return check_workspace(core.load(pointer)['path'],validate_config)
+    dest=core.safe_path(data,'workspace')
+    if not dest.exists():
+        temp=Path(tempfile.mkdtemp(prefix='.workspace-',dir=data))
+        try:
+            copy_seed(temp)
+            try: temp.rename(dest)
+            except OSError:
+                if not dest.exists(): raise
+        finally:
+            if temp.exists(): shutil.rmtree(temp)
+    return check_workspace(dest,validate_config)
+
+def text(req,key,limit=100000):
+    v=req.get(key); core.require(isinstance(v,str) and len(v)<=limit,f'Ongeldige waarde: {key}'); return v
+
+def installed_apps(r,ledger,extra,names=()):
+    """The AI apps in which AgentHub placed this skill."""
+    names={*names,r.get('native_name'),(r.get('previous_pin') or {}).get('native_name')} - {None}
+    placed={a for a,(_,_,root) in core.ADAPTERS.items()
+            if any(ledger.get(root+'/'+n+'/SKILL.md',{}).get('agent')==a for n in names)}|set(extra.get(r['id'],[]))
+    return [a for a in skill_store.APPS if a in placed]
+
+def drop_old_catalog(h):
+    """Versions up to 3.8 shipped a catalog of 167 suggestions (records with a 'section').
+    Remove those that were never placed in an AI app, with their source folders."""
+    doc=h.records(); ledger=core.load(h.ledger,{}); extra=skill_store.extra_installed(h)
+    drop=[r for r in doc['skills'] if 'section' in r and not installed_apps(r,ledger,extra,{r['id']})]
+    if not drop and not doc.get('source_references') and 'provenance' not in doc:
+        return 0
+    gone={r['id'] for r in drop}
+    doc['skills']=[r for r in doc['skills'] if r['id'] not in gone]
+    doc['source_references']=[]; doc.pop('provenance',None)
+    core.save(h.manifest,doc)
+    # A version can be shared by another skill with the same files: keep such a folder.
+    kept={d for r in doc['skills'] for d in (r.get('digest'),(r.get('candidate') or {}).get('digest'),
+                                            (r.get('previous_pin') or {}).get('digest')) if d}
+    for skill_id in sorted(gone):
+        folder=core.safe_path(h.root,'library/'+skill_id)
+        if folder.is_dir() and not folder.is_symlink() and not any(p.name in kept for p in folder.iterdir()):
+            shutil.rmtree(folder)
+    return len(drop)
+
+def snapshot(h,policy,data):
+    """What the app shows: the apps, their connections and the skills AgentHub placed."""
+    drop_old_catalog(h)
+    records=h.records()['skills']; ledger=core.load(h.ledger,{}); extra=skill_store.extra_installed(h)
+    skills=[]
+    for r in records:
+        installed=installed_apps(r,ledger,extra)
+        if installed:
+            # Catalog entries are data, never executed or rendered as markup.
+            blob=((r.get('provenance') or {}).get('security') or {}).get('blob')
+            # The installed version of SKILL.md: Discover compares it with the newest one for "Bijwerken".
+            skills.append({k:r[k] for k in ('id','title','repo','path','native_name','digest') if k in r}|{'installed_agents':installed}
+                          |({'blob':blob} if isinstance(blob,str) and core.PIN.fullmatch(blob) else {}))
+    links=provider_connections.status(data,h)
+    app_status={}
+    for a in skill_store.APPS:
+        native=a in core.ADAPTERS
+        allowed=links[a]['connected'] and policy['allow_native_reset']
+        blocked=cli_reset.blocked(h,a) if allowed else None
+        app_status[a]={'detected':bool(core.native_executable(a,h.home)) if native else links[a]['can_connect'],
+                       'reinstall_available':native and allowed and cli_reinstall.available(h,a),
+                       'reset_available':allowed and blocked is None,'reset_blocked':blocked}
+    return {'connections':links,'workspace':str(h.root),'skills':skills,'agents':app_status,
+            'python':sys.version.split()[0]}
+
+def support_status(data, home):
+    """Fixed status vocabulary only. Never seed, lock, run a CLI or read session files."""
+    family = 'macos' if sys.platform == 'darwin' else 'windows' if sys.platform == 'win32' else 'linux' if sys.platform.startswith('linux') else 'other'
+    local_home = Path(home or Path.home()).expanduser().resolve()
+    found = {a: 'unknown' for a in AGENTS}
+    managed = {a: 'unknown' for a in AGENTS}
+    for agent in AGENTS:
+        try:
+            found[agent] = 'yes' if core.native_executable(agent, local_home) else 'no'
+        except (OSError, ValueError, core.HubError):
+            pass
+    workspace_state, pending, rollback = 'unavailable', 'unknown', 'unknown'
+    try:
+        # A broken editable manifest or instructions must not prevent support.
+        record = workspace_record(data)
+        root = Path(record['path']) if record else core.safe_path(data, 'workspace')
+        if not record and not root.exists():
+            workspace_state = 'not-prepared'
+        else:
+            root = check_workspace(root, validate_config=False)
+            workspace_state = 'available'
+            state = core.safe_path(root, 'state/' + core.sha(str(local_home).encode())[:20])
+            pending = 'yes' if core.safe_path(state, 'pending.json').is_file() else 'no'
+            rollback = 'yes' if core.safe_path(state, 'last.json').is_file() else 'no'
+            ledger = core.load(core.safe_path(state, 'ledger.json'), {})
+            if isinstance(ledger, dict) and all(isinstance(v, dict) and v.get('agent') in AGENTS for v in ledger.values()):
+                listed = {v['agent'] for v in ledger.values()}
+                managed = {a: 'yes' if a in listed else 'no' for a in AGENTS}
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, core.HubError):
+        pass
+    return {'schema': 1, 'platform': family, 'workspace': workspace_state,
+            'policy': desktop_policy.current()['state'], 'pending': pending, 'rollback': rollback,
+            'apps': {a: {'found': found[a], 'registered': managed[a]} for a in AGENTS}}
+
+
+# Only the actions the app uses. Everything else is refused.
+def handle(req,data,home=None):
+    core.require(isinstance(req,dict),'Ongeldig verzoek.')
+    if req.get('action') == 'support_status':
+        return support_status(data, home)
+    with bridge_workspace_lock(data):
+        return handle_in_workspace(req,data,home)
+
+def handle_in_workspace(req,data,home=None):
+    action=text(req,'action',50)
+    controlled={'provider_open':'allow_provider_links',
+                'cli_reset_preview':'allow_native_reset','cli_reset':'allow_native_reset','cli_reset_check':'allow_native_reset',
+                'cli_reinstall_preview':'allow_native_reset','cli_reinstall':'allow_native_reset'}
+    policy=desktop_policy.current()
+    if action in controlled:
+        desktop_policy.permit(controlled[action],policy)
+    if action=='provider_open':
+        return provider_help.open_link(text(req,'agent',30),text(req,'purpose',140))
+    # A reset uses only the existing ledger, even if the editable catalog is damaged.
+    h=core.Hub(workspace(data,not action.startswith('cli_')),home)
+    with h.lock():
+        def require_link(*providers):
+            provider_connections.require(data,h,providers)
+
+        if action=='snapshot':
+            result=snapshot(h,policy,data) | {'desktop_policy':policy}
+            if req.get('include_provider_icons') is True:
+                result['provider_icons']=provider_icons.installed(h.home)
+            return result
+        if action=='provider_connection':
+            return provider_connections.set_connection(data,h,text(req,'provider',30),
+                                                       req.get('connect'),req.get('confirmed'))
+        if action in ('cli_reinstall_preview','cli_reinstall','cli_reset_preview','cli_reset','cli_reset_check'):
+            agent=text(req,'agent',30)
+            require_link(agent)
+            if action=='cli_reinstall_preview': return cli_reinstall.preview_public(h,agent)
+            if action=='cli_reinstall':
+                done=cli_reinstall.apply(h,agent,text(req,'token',64),req.get('confirmed'))
+                routing.turned_off(h,agent)  # An app that was just emptied stays empty.
+                return done
+            if action=='cli_reset_preview': return cli_reset.plan(h,agent)[0]
+            if action=='cli_reset_check': return cli_reset.check(h,agent)
+            done=cli_reset.apply(h,agent,text(req,'token',64),req.get('confirmed'),req.get('plugins',False))
+            routing.turned_off(h,agent)
+            return done
+        if action=='account_plugin_set':
+            # Off or on for this computer only; the account itself is never changed.
+            provider=text(req,'agent',30); on=req.get('enabled')
+            own={'claude':claude_plugins,'codex':codex_plugins}.get(provider)
+            core.require(own and type(on) is bool,'Ongeldige keuze voor deze plugin.')
+            require_link(provider)
+            desktop_policy.permit(desktop_policy.PROVIDER_PLUGIN_FLAG,policy)
+            own.switch(h,text(req,'name',257),on)
+            return {'enabled':on}
+        if action in ('installed_provider_plugins','remove_provider_plugin_preview','remove_provider_plugin'):
+            provider=text(req,'agent',30)
+            # Codex plugins are only shown here: they go with a reset, or one by one in Codex itself.
+            shown=provider=='codex' and action=='installed_provider_plugins'
+            core.require((shown or provider in provider_plugin_inventory.PROVIDERS) and provider in core.load(h.config)['platforms'],
+                         'Deze AI-app heeft geen actieve lokale pluginintegratie.')
+            require_link(provider)
+            if shown: return codex_plugins.inventory(h)
+            if action=='installed_provider_plugins':
+                found=provider_plugin_inventory.inventory(h,provider,policy[desktop_policy.PROVIDER_PLUGIN_FLAG])
+                if provider=='claude':
+                    # The Claude app hands these to a session itself, so the program does not list them all.
+                    # What was removed on this computer is gone here too, although the account still has it.
+                    names=set(claude_plugins.names(h))
+                    found['plugins']=[r for r in found['plugins'] if r['origin']!='account'
+                                      or r.get('enabled') is not False and r['name'].rpartition('@')[0] not in names]+claude_plugins.rows(h)
+                return found
+            desktop_policy.permit(desktop_policy.PROVIDER_PLUGIN_FLAG,policy)
+            plugin=text(req,'name',257)
+            if action=='remove_provider_plugin_preview':
+                return provider_plugin_inventory.preview_remove(h,provider,plugin)
+            return provider_plugin_inventory.remove(h,provider,plugin,text(req,'token',64),req.get('confirmed'))
+        if action=='desktop_skill_list':
+            provider=text(req,'provider',30)
+            enabled=provider not in AGENTS or provider in core.load(h.config)['platforms']
+            connected=provider_connections.status(data,h).get(provider,{}).get('connected',False)
+            return desktop_skills.list_for_desktop(h,provider,policy[desktop_policy.DESKTOP_SKILLS_FLAG] and enabled and connected)
+        if action=='usage_report':
+            days=req.get('days',7)
+            return local_usage.report(h.home,days,env=getattr(h,'env',None))
+        if action=='routing_rules':
+            return {'rules':routing.rules(),'extra':routing.extra()}
+        if action=='routing_auto':
+            # By itself, but only in the apps the user allowed.
+            links=provider_connections.status(data,h)
+            return routing.auto(h,[a for a in routing.APPS if links.get(a,{}).get('connected')],req.get('confirmed'))
+        if action=='instructions_get': return {'text':routing.get_custom(h)}
+        if action=='instructions_set':
+            # Only apps the user linked to AgentHub get the instructions in their file.
+            links=provider_connections.status(data,h)
+            linked=[a for a in routing.FILES if links.get(a,{}).get('connected')]
+            value=req.get('text')
+            core.require(isinstance(value,str) and len(value)<=routing.CUSTOM_MAX*2,'Ongeldige instructies.')
+            return routing.set_custom(h,value,linked,req.get('confirmed'))
+        if action in ('routing_status','routing_set','routing_preview','routing_backups','routing_restore'):
+            agent=text(req,'agent',30)
+            if action=='routing_status': return routing.status(h,agent)
+            if action=='routing_preview': return routing.preview(h,agent)
+            if action=='routing_backups': return {'backups':routing.backups(h,agent)}
+            require_link(agent)
+            if action=='routing_restore': return routing.restore(h,agent,text(req,'name',80),req.get('confirmed'))
+            return routing.set_enabled(h,agent,req.get('enabled'),req.get('confirmed'))
+        if action in ('jetbrains_status','jetbrains_set'):
+            links=provider_connections.status(data,h)
+            connected={a for a,v in links.items() if v.get('connected')}
+            if action=='jetbrains_status': return jetbrains_acp.status(h,connected)
+            return jetbrains_acp.set_agent(h,text(req,'agent',30),req.get('enabled'),req.get('confirmed'),connected)
+        # known: what is stored on this computer, at once and without GitHub; the page asks again for the fresh answer.
+        known=req.get('known') is True
+        if action=='search_online':
+            query=text(req,'query',120); found=core.search_repos(query,req.get('options'),known)
+            return (found or {'repositories':None})|{'skills':core.find_skills(query)}
+        # With each skill's own description: the page and the install dialog say what a skill does.
+        if action=='discover_repo':
+            if known: return core.known_repo(text(req,'repo',300)) or {'known':False}
+            return core.add_summaries(core.discover_repo(text(req,'repo',300)))
+        if action=='check_repos':
+            repos=req.get('repos')
+            core.require(isinstance(repos,list) and len(repos)<=40 and all(isinstance(r,str) and 0<len(r)<=300 for r in repos),'Ongeldige lijst met collecties.')
+            return core.check_repos(repos,known) or {'repositories':None}
+        if action=='evidence_since': return {'since':core.evidence_since(),'new':core.newly_proven(7)}
+        # Owner pictures as data URLs: the app's CSP allows no images from outside.
+        if action=='owner_avatars':
+            owners=req.get('owners')
+            core.require(isinstance(owners,list) and len(owners)<=40 and all(isinstance(o,str) and 0<len(o)<=39 for o in owners),'Ongeldige lijst met makers.')
+            return {'avatars':core.owner_avatars(owners)}
+        if action=='repo_readme': return skill_store.readme(text(req,'repo',300))
+        if action=='repo_commits': return core.repo_commits(text(req,'repo',300))
+        if action=='repo_plugins': return plugin_install.repo_plugins(text(req,'repo',300),req.get('commit'))
+        if action=='plugin_install':
+            core.require(req.get('confirmed') is True,'Bevestig de installatie.')
+            selected=req.get('agents')
+            core.require(isinstance(selected,list) and selected and len(selected)==len(set(selected))
+                         and all(a in skill_store.APPS for a in selected),'Kies minstens één AI-app.')
+            require_link(*selected)
+            return plugin_install.install(h,text(req,'repo',300),req.get('commit'),req.get('plugin'),selected,True)
+        if action=='store_install':
+            core.require(req.get('confirmed') is True,'Bevestig de installatie.')
+            selected=req.get('agents')
+            core.require(isinstance(selected,list) and selected and len(selected)==len(set(selected))
+                         and all(a in skill_store.APPS for a in selected),'Kies minstens één AI-app.')
+            require_link(*selected)
+            commit=req.get('commit')
+            core.require(commit is None or isinstance(commit,str) and core.PIN.fullmatch(commit),'Ongeldige versie.')
+            return skill_store.install(h,text(req,'repo',300),req.get('modules'),selected,req.get('replace') is True,commit)
+        if action=='store_updates':
+            agent=req.get('agent')
+            core.require(agent is None or agent in skill_store.APPS,'Onbekende AI-app.')
+            return skill_store.updates(h,agent)
+        if action=='store_update_many':
+            core.require(req.get('confirmed') is True,'Bevestig deze wijziging.')
+            ids=req.get('ids')
+            core.require(isinstance(ids,list) and 0<len(ids)<=1000 and all(isinstance(x,str) and 0<len(x)<=80 for x in ids),'Kies een of meer skills.')
+            require_link(*{a for id in ids for a in skill_store._installed_agents(h,id)})
+            commits=req.get('commits')
+            core.require(commits is None or isinstance(commits,dict) and len(commits)<=1000
+                         and all(isinstance(k,str) and 0<len(k)<=300 and isinstance(v,str) and core.PIN.fullmatch(v) for k,v in commits.items()),'Ongeldige versies.')
+            return skill_store.update_many(h,ids,commits)
+        if action=='store_remove_local':
+            core.require(req.get('confirmed') is True,'Bevestig deze wijziging.')
+            desktop_policy.permit(desktop_policy.DESKTOP_SKILLS_FLAG,policy)
+            agent=text(req,'agent',30); require_link(agent)
+            return skill_store.remove_local(h,agent,text(req,'name',64))
+        if action in ('store_update','store_remove'):
+            core.require(req.get('confirmed') is True,'Bevestig deze wijziging.')
+            id=text(req,'id',80)
+            if action=='store_update':
+                require_link(*skill_store._installed_agents(h,id))
+                return skill_store.update(h,id)
+            agent=text(req,'agent',30)
+            require_link(agent)
+            return skill_store.remove(h,id,agent)
+        raise core.HubError('Onbekende beheeractie.')
+
+def respond(req,data,home=None):
+    """{'ok': True, 'data': ...} or {'ok': False, 'error': ...}; never raises."""
+    try: return {'ok':True,'data':handle(req,data,home)}
+    except Exception as e: return {'ok':False,'error':str(e) or type(e).__name__}
+
+def dispatch(req,data,home=None):
+    # Downloads of small repositories are kept per exact commit for the next action.
+    core.use_downloads(Path(data)/'cache'/'downloads')
+    try:
+        with contextlib.redirect_stdout(io.StringIO()): return respond(req,data,home)
+    finally: core.use_downloads(None)
+
+# Actions that only read (files, the GitHub cache, a provider's own list): in the lasting process
+# they run side by side. Everything else is a change and runs alone. Snapshot is a change: it
+# cleans up a catalog of old versions. The app and its window keep the same list.
+READ_ONLY=frozenset({'support_status','routing_rules','instructions_get','routing_status','routing_preview',
+                     'routing_backups','jetbrains_status','desktop_skill_list','installed_provider_plugins',
+                     'usage_report','store_updates','search_online','discover_repo','check_repos','evidence_since',
+                     'owner_avatars','repo_readme','repo_commits','repo_plugins'})
+LINE_MAX=2*1024*1024
+
+class Gate:
+    """Reads share, a change is alone; a waiting change goes before new reads."""
+    def __init__(self):
+        self.cond=threading.Condition(); self.readers=0; self.writing=False; self.waiting=0
+    @contextlib.contextmanager
+    def read(self):
+        with self.cond:
+            while self.writing or self.waiting: self.cond.wait()
+            self.readers+=1
+        try: yield
+        finally:
+            with self.cond: self.readers-=1; self.cond.notify_all()
+    @contextlib.contextmanager
+    def write(self):
+        with self.cond:
+            self.waiting+=1
+            try:
+                while self.writing or self.readers: self.cond.wait()
+            finally: self.waiting-=1
+            self.writing=True
+        try: yield
+        finally:
+            with self.cond: self.writing=False; self.cond.notify_all()
+
+def serve(lines,write,data,home=None,workers=8):
+    """One lasting engine per app session: each line is {"id": n, "request": {...}}; each answer is
+    {"id": n, "ok": ..., ...}, in the order they finish. Ends when the lines end (the app closed
+    its side), after the running requests."""
+    import concurrent.futures
+    data=Path(data)
+    core.use_downloads(data/'cache'/'downloads')
+    core.SHARED_LOCKS=core.SharedLocks()
+    gate=Gate()
+    pool=concurrent.futures.ThreadPoolExecutor(max_workers=workers,thread_name_prefix='agenthub-request')
+    def one(rid,req):
+        action=req.get('action') if isinstance(req,dict) else None
+        with (gate.read() if action in READ_ONLY else gate.write()): response=respond(req,data,home)
+        write({'id':rid,**response})
+    write({'id':None,'ready':True})
+    try:
+        for raw in lines:
+            try:
+                msg=json.loads(raw); rid=msg['id']; req=msg['request']
+                core.require(type(rid) is int and rid>=0,'Ongeldig verzoek.')
+            except Exception: write({'id':None,'ok':False,'error':'Ongeldig verzoek.'}); continue
+            pool.submit(one,rid,req)
+    finally:
+        pool.shutdown(wait=True)
+
+def serve_stdio(data):
+    """The protocol keeps its own copies of stdin and stdout; the standard ones become empty, so a
+    print() or a child process (git, an AI app's own program) can neither read requests nor
+    write into the answers."""
+    proto_in=os.fdopen(os.dup(0),'rb'); proto_out=os.fdopen(os.dup(1),'wb')
+    null=os.open(os.devnull,os.O_RDWR); os.dup2(null,0); os.dup2(null,1); os.close(null)
+    sys.stdin=open(os.devnull,encoding='utf-8'); sys.stdout=open(os.devnull,'w',encoding='utf-8')
+    guard=threading.Lock()
+    def write(obj):
+        line=(json.dumps(obj,ensure_ascii=True)+'\n').encode('ascii')
+        with guard: proto_out.write(line); proto_out.flush()
+    def lines():
+        while True:
+            raw=proto_in.readline(LINE_MAX+1)
+            if not raw: return
+            if len(raw)>LINE_MAX:
+                write({'id':None,'ok':False,'error':'Verzoek te groot.'}); return
+            yield raw
+    serve(lines(),write,data)
+
+def main(argv):
+    # No home override from desktop IPC; tests call dispatch with isolated home.
+    if len(argv)==3 and argv[2]=='--serve':
+        serve_stdio(Path(argv[1]).resolve()); return
+    try:
+        core.require(len(argv)==2,'Appdatapad ontbreekt.')
+        raw=sys.stdin.buffer.read(2*1024*1024+1); core.require(len(raw)<=2*1024*1024,'Verzoek te groot.')
+        result=dispatch(json.loads(raw),Path(argv[1]).resolve())
+    except Exception as e: result={'ok':False,'error':str(e)}
+    print(json.dumps(result,ensure_ascii=True))
+
+if __name__=='__main__':
+    main(sys.argv)

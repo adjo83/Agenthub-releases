@@ -1,0 +1,120 @@
+"""Claude Code plugins that come from the user's claude.ai account.
+
+They are not installed in ~/.claude, so removing files does not remove them. The Claude app keeps
+them in its own folder and hands them to every session as "<name>@inline"; the terminal downloads
+them to plugins/synced and loads them as "<name>@synced". Claude Code leaves one out when a settings
+file says "<name>@inline": false or "<name>@synced": false under enabledPlugins
+(code.claude.com/docs/en/plugins/loading). AgentHub only reads these folders and never changes the account.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+
+import app_homes
+import install as core
+import plugin_connections
+
+LABEL = 'Plugins uit je claude.ai-account'
+STAY = 'Basisplugins en koppelingen uit je claude.ai-account: '
+ORIGINS = ('inline', 'synced')
+_NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\Z')
+_MAX = 1000
+
+
+def _json(path):
+    try:
+        raw = core.read_file(path)
+        doc = json.loads(raw) if raw else None
+    except (OSError, ValueError, RecursionError, core.HubError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _name(folder):
+    name = (_json(folder / '.claude-plugin/plugin.json') or {}).get('name')
+    return name if isinstance(name, str) and _NAME.fullmatch(name) else None
+
+
+def _folders(h):
+    """(plugin folder, added by the user): from the Claude app (only those it still lists) and the terminal."""
+    local = h.home / 'AppData/Local'
+    for listing in sorted(local.glob('Claude-Data/*/rpm/*/*/manifest.json'))[:_MAX]:
+        plugins = (_json(listing) or {}).get('plugins')
+        for plugin in (plugins if isinstance(plugins, list) else [])[:_MAX]:
+            ident = plugin.get('id') if isinstance(plugin, dict) else None
+            if isinstance(ident, str) and _NAME.fullmatch(ident):
+                yield listing.parent / ident, plugin.get('installedBy', 'user') == 'user'
+    base, rest = app_homes.locate(h, '.claude/plugins')
+    synced = Path(base) / rest / 'synced'
+    for depth in ('*', '*/*', '*/*/*'):
+        for found in sorted(synced.glob(depth + '/.claude-plugin/plugin.json'))[:_MAX]:
+            yield found.parent.parent, True
+
+
+def names(h):
+    try:
+        return sorted({name for folder, _ in _folders(h) if (name := _name(folder))})
+    except OSError:
+        return []
+
+
+def managed(h):
+    """The account's plugins an administrator added: Claude loads them whatever this computer says."""
+    try:
+        return {_name(folder) for folder, own in _folders(h) if not own}
+    except OSError:
+        return set()
+
+
+def staying(h):
+    """name -> folder of the account's plugins a reset leaves on: not added by the user, or with a connection."""
+    try:
+        return {name: folder for folder, own in _folders(h) if (name := _name(folder))
+                and (not own or plugin_connections.connects(folder))}
+    except OSError:
+        return {}
+
+
+def _settings(h):
+    path = app_homes.path(h, '.claude/settings.json')
+    if not path.exists():
+        return path, {}
+    doc = _json(path)
+    core.require(doc is not None and isinstance(doc.get('enabledPlugins', {}), dict),
+                 'AgentHub kan settings.json van Claude Code niet veilig aanpassen.')
+    return path, doc
+
+
+def rows(h):
+    """The account's plugins as Mijn apps shows them. One that was removed here is gone, not listed as off."""
+    try:
+        enabled = _settings(h)[1].get('enabledPlugins', {})
+    except core.HubError:
+        enabled = {}
+    fixed = managed(h)
+    return [{'name': f'{name}@{ORIGINS[0]}', 'title': name, 'scope': 'user', 'version': '', 'source': '', 'origin': 'account',
+             'enabled': True, 'can_remove': name not in fixed} for name in names(h) if enabled.get(f'{name}@{ORIGINS[0]}') is not False]
+
+
+def switch(h, key, on):
+    """One plugin from the account on or off on this computer, in the app and in the terminal."""
+    name = key.removesuffix('@' + ORIGINS[0])
+    core.require(name != key and name in names(h), 'Deze plugin hoort niet bij je claude.ai-account op deze computer.')
+    path, doc = _settings(h)
+    enabled = {k: v for k, v in doc.get('enabledPlugins', {}).items() if k not in {f'{name}@{origin}' for origin in ORIGINS}}
+    if not on:
+        enabled |= {f'{name}@{origin}': False for origin in ORIGINS}
+    new = {k: v for k, v in doc.items() if k != 'enabledPlugins'} | ({'enabledPlugins': enabled} if enabled else {})
+    if new != doc:
+        core.atomic(path, (json.dumps(new, ensure_ascii=False, indent=2) + '\n').encode())
+
+
+def after_reset(enabled, plugins, stay):
+    """What stays of enabledPlugins after a reset: the account's plugins that go off, and the lines of what stays.
+
+    One turned off earlier stays off, also when the app is not there to list it."""
+    enabled = enabled if isinstance(enabled, dict) else {}
+    kept = {key: on for key, on in enabled.items() if key in stay or key.endswith('@builtin') or on is False and key.rpartition('@')[2] in ORIGINS}
+    return kept | {f'{name}@{origin}': False for name in plugins for origin in ORIGINS}
