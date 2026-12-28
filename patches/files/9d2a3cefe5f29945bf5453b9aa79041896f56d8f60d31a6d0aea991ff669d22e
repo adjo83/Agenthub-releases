@@ -1,0 +1,126 @@
+"""What a reset leaves alone in the plugin folders of an app.
+
+A reset takes away what the user added, never what comes with the app itself and never a connection
+(MCP or app). A plugin can bring a connection: taking away the plugin would break it, so that plugin stays
+whole. The apps keep a list of installed plugins as well; it is rewritten to name only what stays.
+"""
+from __future__ import annotations
+
+import json
+
+import app_homes
+import install as core
+
+LABEL = 'Plugins met een koppeling: '
+_FILES = ('.mcp.json', 'mcp.json', 'mcp_config.json', '.app.json')
+_FOLDERS = ('', '.claude-plugin/', '.codex-plugin/', '.grok-plugin/', '.muse-plugin/', '.plugin/')
+_KEYS = ('mcpServers', 'mcp_servers', 'apps')
+CLAUDE, GROK, MUSE = '.claude/plugins', '.grok/installed-plugins', '.local/share/muse/plugins'
+
+
+def _doc(path):
+    try:
+        raw = core.read_file(path)
+        doc = json.loads(raw) if raw else None
+    except (OSError, ValueError, RecursionError, core.HubError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def children(path):
+    try:
+        return sorted((p for p in path.iterdir() if p.is_dir()), key=lambda p: p.name)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+
+
+def connects(folder, depth=0):
+    """Whether this plugin brings a connection. Depth: how many folders (version, package) lie in between."""
+    if any((folder / name).exists() for name in _FILES):
+        return True
+    if any(doc.get(key) for name in _FOLDERS if (doc := _doc(folder / f'{name}plugin.json')) for key in _KEYS):
+        return True
+    return depth > 0 and any(connects(child, depth - 1) for child in children(folder))
+
+
+def _bytes(doc):
+    return (json.dumps(doc, ensure_ascii=False, indent=2) + '\n').encode()
+
+
+def _only(doc, table, keys):
+    """This list with only these entries, or None when it is not the list AgentHub knows."""
+    rows = doc.get(table) if doc else None
+    return _bytes(doc | {table: {k: v for k, v in rows.items() if k in keys}}) if isinstance(rows, dict) else None
+
+
+def claude_keys(h):
+    """The installed plugins (name@market) of Claude Code that bring a connection."""
+    root = app_homes.path(h, CLAUDE)
+    listed = (_doc(root / 'installed_plugins.json') or {}).get('plugins')
+    listed = listed if isinstance(listed, dict) else {}
+    found = set()
+    for market in children(root / 'cache'):
+        catalog = _doc(root / 'marketplaces' / market.name / '.claude-plugin/marketplace.json') or {}
+        rows = catalog.get('plugins')
+        named = {row.get('name') for row in (rows if isinstance(rows, list) else []) if isinstance(row, dict) and row.get('mcpServers')}
+        found |= {key for plugin in children(market) if (key := f'{plugin.name}@{market.name}') in listed
+                  and (plugin.name in named or connects(plugin, 1))}
+    return found
+
+
+def spared(h, agent):
+    """(paths a reset leaves alone, new content for lists, names for the user)."""
+    keep, lists, names = set(), {}, set()
+    if agent == 'claude':
+        root = app_homes.path(h, CLAUDE)
+        # Claude Code's own files: they come back by themselves and hold nothing the user added.
+        for pattern in ('empty-bunfig.toml', 'plugin-directory-cache*.json', 'store/*_builtin-*', 'data/*-builtin'):
+            keep |= {f'{CLAUDE}/' + p.relative_to(root).as_posix() for p in root.glob(pattern)}
+        # So do the empty data folders it makes for each plugin.
+        keep |= {f'{CLAUDE}/' + p.relative_to(root).as_posix() for p in (root / 'data', *children(root / 'data'))
+                 if p.is_dir() and not any(not one.is_dir() for one in p.rglob('*'))}
+        keys = claude_keys(h)
+        markets = {key.partition('@')[2] for key in keys}
+        for key in keys:
+            name, _, market = key.partition('@')
+            names.add(name)
+            keep |= {f'{CLAUDE}/cache/{market}/{name}', f'{CLAUDE}/data/{name}-{market}', f'{CLAUDE}/marketplaces/{market}'}
+        if keys:
+            known = _doc(root / 'known_marketplaces.json')
+            lists = {f'{CLAUDE}/installed_plugins.json': _only(_doc(root / 'installed_plugins.json'), 'plugins', keys),
+                     f'{CLAUDE}/known_marketplaces.json': _bytes({k: v for k, v in known.items() if k in markets}) if known else None}
+    elif agent == 'antigravity':
+        for plugin in children(app_homes.path(h, '.gemini/config/plugins')):
+            if connects(plugin):
+                keep.add(f'.gemini/config/plugins/{plugin.name}')
+                names.add(plugin.name)
+    elif agent == 'grok-desktop':
+        for plugin in children(app_homes.path(h, '.grok/plugins')):
+            if connects(plugin):
+                keep.add(f'.grok/plugins/{plugin.name}')
+                names.add(plugin.name)
+        registry = _doc(app_homes.path(h, GROK) / 'registry.json')
+        repos = (registry or {}).get('repos')
+        # A collection from GitHub holds its plugins in folders of their own.
+        ids = {p.name for p in children(app_homes.path(h, GROK)) if connects(p, 2)}
+        for one in ids:
+            row = repos.get(one) if isinstance(repos, dict) else None
+            plugins = row.get('plugins') if isinstance(row, dict) else None
+            keep.add(f'{GROK}/{one}')
+            names |= set(plugins) if isinstance(plugins, dict) and plugins else {one}
+        if ids:
+            lists[f'{GROK}/registry.json'] = _only(registry, 'repos', ids)
+    elif agent == 'muse':
+        root = app_homes.path(h, MUSE)
+        ids = set()
+        for market in children(root / 'cache'):
+            for plugin in children(market) if market.name != 'builtin' else []:
+                if connects(plugin, 2):
+                    ids.add(plugin.name)
+                    keep |= {f'{MUSE}/cache/{market.name}/{plugin.name}', f'{MUSE}/data/{plugin.name}'}
+        names |= ids
+        if ids:
+            lists[f'{MUSE}/installed.json'] = _only(_doc(root / 'installed.json'), 'plugins', ids)
+    # A list AgentHub cannot read stays as it is: the plugins that stay may need it.
+    keep |= {rel for rel, raw in lists.items() if raw is None}
+    return keep, {rel: raw for rel, raw in lists.items() if raw is not None}, sorted(names, key=str.casefold)

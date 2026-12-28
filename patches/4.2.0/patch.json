@@ -18,20 +18,20 @@
    "size": 25510
   },
   "engine/claude_plugins.py": {
-   "sha256": "5b5012f1359843422d03dd2615652c78f58f1ad4dd54504f5fce2b2f3b9e639c",
-   "size": 4280
+   "sha256": "54da102074d16cf969e03c43153160b99a87d808a28bd16934050f67beba2a68",
+   "size": 4831
   },
   "engine/cli_reinstall.py": {
    "sha256": "ee164189b27782f256225f7286669a5debc029317ff25d3d9a68672e152a7f09",
    "size": 26796
   },
   "engine/cli_reset.py": {
-   "sha256": "334613f42b2655c2b9be90c425b8e16097c2c447c94937a9c7a61e20637ac07e",
-   "size": 19881
+   "sha256": "5abe5e93673120524f5e63756e09b44dfec8dec6e1c1ad7bb2ca4ba21915a5d6",
+   "size": 21806
   },
   "engine/codex_plugins.py": {
-   "sha256": "bc57f6e29c6865a92954d97e43f4a209064e9b7d28f5ee616dc11cfe0c5d376a",
-   "size": 12916
+   "sha256": "b0ef914a8594a9521a303143294bcb0bcb9b7383edc136af2119b49984554e6b",
+   "size": 13567
   },
   "engine/config.json": {
    "sha256": "cabec97d6f0e03f43030f2acd5712e73710686360c08cc864e92eb3c9a596889",
@@ -76,6 +76,10 @@
   "engine/manifest.json": {
    "sha256": "c121c9ddc4b5d7a1fa4c165130daa3cb1ea2222bf4ea3697caa1c29c2bd8eb33",
    "size": 61
+  },
+  "engine/plugin_connections.py": {
+   "sha256": "9d2a3cefe5f29945bf5453b9aa79041896f56d8f60d31a6d0aea991ff669d22e",
+   "size": 6229
   },
   "engine/plugin_install.py": {
    "sha256": "eea062aa5c9133bebbe7d59fedacaeb49452c846af23669cc2dde0556d752ae5",
@@ -161,32 +165,32 @@
    "sha256": "2b5bedcf2f7a801f637686f3583bd1fdfe987e6eda47c983e2eb34faf3a59b31",
    "size": 20539
   },
-  "ui/assets/Discover-DmHgi2pv.js": {
-   "sha256": "23fe50cf2d082fd97c42e5297770d749c1c1205bedd7009cc60fa91f3ac80bcc",
+  "ui/assets/Discover-Cx3zIugV.js": {
+   "sha256": "c2f41cdedb481a2e3a300cb1372ba9c6a17f080ce10025c06f39636b1a2e4089",
    "size": 42115
   },
-  "ui/assets/RoutingPage-Cl9cnul3.js": {
-   "sha256": "0e7989cba10c22c342c10557426f0be6c8dc2625df90ddd2aa5cde5f41d38382",
+  "ui/assets/RoutingPage-BjClY5D_.js": {
+   "sha256": "2f5e5425b2aea4db5cc8b0b947946f872bee508c64e991866e5beecdd8645801",
    "size": 8878
   },
-  "ui/assets/Settings-bakHTh7v.js": {
-   "sha256": "f4af4004b499d0735c74884bacf21330e69036b1390c2a7827bc2737d44519dc",
-   "size": 26663
+  "ui/assets/Settings-Dm83eQGx.js": {
+   "sha256": "bcd13f85f06cfb222d215f6d6fc7ced45564587535a4e39dd937baa9480035c6",
+   "size": 26693
   },
-  "ui/assets/UsagePage-C0JXdqLn.js": {
-   "sha256": "bcef0e8b5ec06f7620f62c19bb304511205dea5631128ba03d27cb0bc2158738",
+  "ui/assets/UsagePage-BiNlX02U.js": {
+   "sha256": "ee1eac7ee3914b935b5b3861182eabd8aad247bc88350eca0e6ea4ec43baa2be",
    "size": 11948
+  },
+  "ui/assets/index-KeoXBs8H.js": {
+   "sha256": "35a8e1a13e8477a3c7a0459eac4d3327005d6e05232dcc66e6f3dbff6728689b",
+   "size": 412442
   },
   "ui/assets/index-eW1HWDrI.css": {
    "sha256": "323591c8996279cc896e05e6db1b3bebee3656e1ea44ca4b24f9b4257b3ed21e",
    "size": 64477
   },
-  "ui/assets/index-ndkkTQqJ.js": {
-   "sha256": "e52ff95a7a40009f793fec5b33e5e667486a0089f15522bc68d1e61f2e8c5724",
-   "size": 412338
-  },
   "ui/index.html": {
-   "sha256": "c0415ef25c69f40c9cf239369088cc6180c5331250a5d9fa42cecd6f5d8ec1f8",
+   "sha256": "a15635115039550a068caa919d2c01e69223aeb26e2c981f133e93f6d9051267",
    "size": 479
   },
   "ui/logo.png": {
@@ -223,6 +227,6 @@
   }
  },
  "native": "5a54b557f41ec05d",
- "notes": "Reset van Codex zet nu ook de plugins uit je ChatGPT-account uit. Elke plugin uit je account heeft bij Mijn apps een schakelaar voor deze computer. Na een reset zie je wat weg is, wat uit staat en wat blijft. Reset van Grok Build en Muse Code haalt nu ook hun plugins weg.",
- "patch": 2
+ "notes": "Een reset laat basisplugins, ingebouwde skills en alle koppelingen (MCP) nu met rust, ook als een plugin zo'n koppeling levert. Plugins uit je ChatGPT-account blijven zoals ze zijn.",
+ "patch": 3
 }
