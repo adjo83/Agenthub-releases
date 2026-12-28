@@ -1,0 +1,232 @@
+{
+ "app_version": "4.2.0",
+ "files": {
+  "engine/README.md": {
+   "sha256": "6d286d5f7c447dffbee11daa62af593f4b0df152104a8f0eed00d50ba1499560",
+   "size": 3163
+  },
+  "engine/agent_readiness.py": {
+   "sha256": "11470085903dba3dda6c0c79a3b72702b6e846a9fabcf26243508a2767f5e529",
+   "size": 10464
+  },
+  "engine/app_homes.py": {
+   "sha256": "3be427c3a2de41d6aaf681baba4c679d0334ec319fc75b82c98b2f7dc6b93fad",
+   "size": 5404
+  },
+  "engine/bridge.py": {
+   "sha256": "e25222ea16fa1f6c320cee0734876c9ad4df88b88a84b018fd7a0a3f715c4c1c",
+   "size": 24403
+  },
+  "engine/claude_plugins.py": {
+   "sha256": "1fa75f2cac15028eb8afebff1bc94fbbffbbc6864e56a920b370cb1302441140",
+   "size": 2741
+  },
+  "engine/cli_reinstall.py": {
+   "sha256": "ee164189b27782f256225f7286669a5debc029317ff25d3d9a68672e152a7f09",
+   "size": 26796
+  },
+  "engine/cli_reset.py": {
+   "sha256": "ae931b4f1b63e23bb8427c6bd52aec395a1c2bf471fcdc41ed6a5b9290b7d3ec",
+   "size": 16357
+  },
+  "engine/codex_plugins.py": {
+   "sha256": "469ed073c66345aba59e1582da71e9efdb71c67e69e76ac4e398383e3279b313",
+   "size": 8935
+  },
+  "engine/config.json": {
+   "sha256": "cabec97d6f0e03f43030f2acd5712e73710686360c08cc864e92eb3c9a596889",
+   "size": 323
+  },
+  "engine/desktop_policy.py": {
+   "sha256": "191a1a988e43469b6d5e92853cf5d4eb1c52ecaf1541d97affe1d337ecce3679",
+   "size": 3099
+  },
+  "engine/desktop_skills.py": {
+   "sha256": "8258b8d691919293e5f31a973efab98cce393d5a8659dcb0449a4854ff96d5ff",
+   "size": 4820
+  },
+  "engine/install.py": {
+   "sha256": "779a14da58c3f7ac2a3ff34d9f328b41fc75c10f5f211bea643bdb98efdeb227",
+   "size": 181353
+  },
+  "engine/instructions/antigravity.md": {
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "size": 0
+  },
+  "engine/instructions/claude.md": {
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "size": 0
+  },
+  "engine/instructions/codex.md": {
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "size": 0
+  },
+  "engine/instructions/common.md": {
+   "sha256": "cab923ef64043500f7f327839dced8bf1253f4f7de4d0e9b7da6eb063d0cfa26",
+   "size": 611
+  },
+  "engine/jetbrains_acp.py": {
+   "sha256": "96fef87ab2dbaa3d493b3f867d3092be4ec5c039599be8dba699407703f562d8",
+   "size": 11501
+  },
+  "engine/local_usage.py": {
+   "sha256": "773a4bb872ac1f6be8e0a8d75a5a426828451c9d63940ea982750134c46510d6",
+   "size": 14188
+  },
+  "engine/manifest.json": {
+   "sha256": "c121c9ddc4b5d7a1fa4c165130daa3cb1ea2222bf4ea3697caa1c29c2bd8eb33",
+   "size": 61
+  },
+  "engine/plugin_install.py": {
+   "sha256": "eea062aa5c9133bebbe7d59fedacaeb49452c846af23669cc2dde0556d752ae5",
+   "size": 18832
+  },
+  "engine/provider_connections.py": {
+   "sha256": "9c350b47a041144fa2ad5d85e89a0766627f851ae90d75dd788dddd8d75e2b5d",
+   "size": 8603
+  },
+  "engine/provider_help.py": {
+   "sha256": "0c6be597193f07abd26387b922156598b71272f62d776666fdbbcf804e0660cd",
+   "size": 3941
+  },
+  "engine/provider_icons.py": {
+   "sha256": "677cda161f5bb532cbbbe8c14b2a5f15c3f2961543f8212ecdc4246b3b6a986b",
+   "size": 8959
+  },
+  "engine/provider_plugin_inventory.py": {
+   "sha256": "8e05d13793b109c1afc13b78886ce41e7fc663cfbfb41def6bed029b0178f2cf",
+   "size": 8845
+  },
+  "engine/routing.py": {
+   "sha256": "0cae21549b889b73b962f01cc391d3456df3ab0ad7c31aa19e950e764b83864c",
+   "size": 21934
+  },
+  "engine/search_facets.json": {
+   "sha256": "43036a99e2fe6c29745d28c3dcd2081980b80bdded73d7d11aafe69de1ab9b47",
+   "size": 9894
+  },
+  "engine/skill_store.py": {
+   "sha256": "3562634f8f84e36a62e3f80fa091582d6d65bdf3bc320d70278e69c1463947e1",
+   "size": 23987
+  },
+  "engine/tests/catalog_fixture.py": {
+   "sha256": "798ef01a5b89a8be7a558ebe734403bc36ad67e1c30063cf98fdcb44ef268db0",
+   "size": 1766
+  },
+  "engine/tests/test_advanced_search.py": {
+   "sha256": "37983e18f25d49bfe1a33d06edab2940fd859fd3c296ba7030b96f4ece97d47f",
+   "size": 9666
+  },
+  "engine/tests/test_app_homes.py": {
+   "sha256": "fc0aeb892994aa14622582592373f41acfb7ae28ea522a97b8bc1ede4817a354",
+   "size": 5498
+  },
+  "engine/tests/test_catalog_platforms.py": {
+   "sha256": "e368f19374d66cc09b90a07f5a57f2f1b8110596247c88ad18c64b6a61edadd4",
+   "size": 4087
+  },
+  "engine/tests/test_evidence.py": {
+   "sha256": "53af4b06910d79ccb9c5e1b4e0d9d6a881313ffc4a35e158df3d6778e47fe51f",
+   "size": 27075
+  },
+  "engine/tests/test_hub.py": {
+   "sha256": "0cc38c99dcc101f893184cd8c76eb189054bdad0e697c4a2bbd71505a84dafed",
+   "size": 14515
+  },
+  "engine/tests/test_inventory_release.py": {
+   "sha256": "e546d0c50b160dba0f94885c70abcbba7124b1ec80c957e1671e0588c194ef7a",
+   "size": 9292
+  },
+  "engine/tests/test_jetbrains_acp.py": {
+   "sha256": "935091281f7604f2c4ed1efbec7eef3a8f863ec4ef758480836c27cccf3f8ef6",
+   "size": 12827
+  },
+  "engine/tests/test_local_usage.py": {
+   "sha256": "5b6484c8604c6849165726cb75c08d212021ee650c257bc52b87d90ff30537f2",
+   "size": 8304
+  },
+  "engine/tests/test_routing.py": {
+   "sha256": "c0a0b9cef6f164fa67d50c95a549aa30f718a70595f35cd2d854b6b8bfaa0d6e",
+   "size": 25924
+  },
+  "engine/tests/test_runtime_packaging.py": {
+   "sha256": "2a3ef9bdd392aa748fdc53facaeec675f916278e55cba4e44f79a396eda3a297",
+   "size": 1903
+  },
+  "engine/tests/test_security_audit.py": {
+   "sha256": "46f1cec5d8352ace5b45e5ee41375184a2f98d65dd29c33f44918066b2f9b72c",
+   "size": 8680
+  },
+  "engine/tests/test_source_security.py": {
+   "sha256": "2b5bedcf2f7a801f637686f3583bd1fdfe987e6eda47c983e2eb34faf3a59b31",
+   "size": 20539
+  },
+  "ui/assets/Discover-U5KfY6Ek.js": {
+   "sha256": "77545e81f0d3f184af1fd1d9f20c530cd2e0945780c7897a0a6230702ec6788b",
+   "size": 42118
+  },
+  "ui/assets/RoutingPage-DgtsMzRj.js": {
+   "sha256": "8fc4977e29c660e253ee7fbd6945ae7d0e56e82367f222440a1b718dc0e7c893",
+   "size": 8912
+  },
+  "ui/assets/Settings-BiySxZKP.js": {
+   "sha256": "6816874e2715fcf701b958d376b94dffb4c044c16fe57c58d1a4ff05a0738acf",
+   "size": 25112
+  },
+  "ui/assets/UsagePage-CVC2xxDj.js": {
+   "sha256": "3fcccd5bde8ab7ef2854039be54761933c8f95ebba3efe78c741d0da40b31ccf",
+   "size": 11953
+  },
+  "ui/assets/index-CGFaxTn1.js": {
+   "sha256": "8153e60538de56e7fa9a54679e8b4568011086d77f2d75f40903ce27d06b9c6f",
+   "size": 407998
+  },
+  "ui/assets/index-DMKUHDwH.css": {
+   "sha256": "2876c3a74ac94b24f97575463f3f5c726eebe54f14070d127c2c32b006580f94",
+   "size": 64521
+  },
+  "ui/assets/switch-B8vfHeaI.js": {
+   "sha256": "2b434ac1219d75e1356f5c680fc171d5659901869d7224a2b6b86e0f964ac775",
+   "size": 4366
+  },
+  "ui/index.html": {
+   "sha256": "7334478a450e96e999b43af9143f25868954243dea6d14801930c742719de071",
+   "size": 479
+  },
+  "ui/logo.png": {
+   "sha256": "3c86b5e0a8cfe47ad3ecc4bfbdf0c18d4465ec59489c580974768af3028178c9",
+   "size": 15418
+  },
+  "ui/look.js": {
+   "sha256": "0ebb165db22186d66046df22c8f1f7e9b99c4a8201afd3797e0ae3bb1c938005",
+   "size": 520
+  },
+  "ui/provider-icons/antigravity.svg": {
+   "sha256": "b7641359bff824b01eac377a6fcb47306210a2e21273e9212909c6ba7b9f2b48",
+   "size": 858
+  },
+  "ui/provider-icons/claude.svg": {
+   "sha256": "d88bfc1d296a2942dd27aaf5ca129423a972e7666f0d3f87506917d2c12f296e",
+   "size": 885
+  },
+  "ui/provider-icons/codex.svg": {
+   "sha256": "1caabf3b0da9e290ce95b09bf09d43639bc86b6358274da6243aea981a753d6b",
+   "size": 656
+  },
+  "ui/provider-icons/grok.svg": {
+   "sha256": "116d245e7dbfe0825e2caeeba7ea9aa170184cab058204a1204f0b1df6942fe8",
+   "size": 513
+  },
+  "ui/provider-icons/junie.svg": {
+   "sha256": "0ba9d1f101a221591557bd5397c47bacbbcc1e02dfd852060d3653c4d5a7caa4",
+   "size": 514
+  },
+  "ui/provider-icons/muse.svg": {
+   "sha256": "e4e0a145ae6f8b2ecd8912a322f1e9ac6ff57303ba2e92bca255d98d28dfe097",
+   "size": 511
+  }
+ },
+ "native": "5a54b557f41ec05d",
+ "notes": "- Een reset van Claude Code zet nu ook de plugins uit je claude.ai-account uit op deze computer\n- Het venster noemt die plugins bij naam en zegt hoe je ze weer aanzet; je account verandert niet",
+ "patch": 1
+}

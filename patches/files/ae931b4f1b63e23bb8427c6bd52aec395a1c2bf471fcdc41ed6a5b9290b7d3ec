@@ -1,0 +1,366 @@
+"""Reset of one AI app: removes what was added to it, keeps how it is used.
+
+Removed: skills, plugins, the user's own instructions, agents, commands,
+answer styles and hooks. Kept: conversations, settings, MCP links, the sign-in,
+the installed program and everything this module does not name. Nothing is kept as a backup.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+import app_homes
+import claude_plugins
+import codex_plugins
+import jetbrains_acp
+import install as core
+
+SKILLS, PLUGINS, RULES = 'Skills', 'Plugins', 'Eigen instructies'
+AGENTS, COMMANDS, STYLES, HOOKS = 'Eigen agents', 'Eigen opdrachten', 'Antwoordstijlen', 'Automatische acties (hooks)'
+PLUGIN_LIST = 'Plugins, marktplaatsen en hooks in settings.json'
+# What a reset removes, relative to the home folder: (label, keep). keep None
+# removes the file or folder completely; a set empties the folder except for
+# those names. Anything not named here stays.
+ENVIRONMENT = {
+    'codex': {
+        '.codex/AGENTS.md': (RULES, None),
+        '.codex/AGENTS.override.md': (RULES, None),
+        '.agents/skills': (SKILLS, None),
+        # .system holds the skills that come with Codex itself.
+        '.codex/skills': (SKILLS, frozenset({'.system'})),
+        '.codex/prompts': (COMMANDS, None),
+        '.codex/rules': ('Opdrachtregels', None),
+        '.codex/hooks.json': (HOOKS, None),
+    },
+    'claude': {
+        '.claude/CLAUDE.md': (RULES, None),
+        '.claude/rules': (RULES, None),
+        '.claude/skills': (SKILLS, None),
+        '.claude/plugins': (PLUGINS, None),
+        '.claude/agents': (AGENTS, None),
+        '.claude/commands': (COMMANDS, None),
+        '.claude/output-styles': (STYLES, None),
+        '.claude/hooks': (HOOKS, None),
+    },
+    'antigravity': {
+        '.gemini/config/rules': (RULES, None),
+        '.gemini/GEMINI.md': (RULES, None),
+        '.gemini/AGENTS.md': (RULES, None),
+        # Also global rules for the Antigravity app and CLI (antigravity.google/docs/rules).
+        '.gemini/config/AGENTS.md': (RULES, None),
+        '.gemini/config/GEMINI.md': (RULES, None),
+        '.gemini/config/skills': (SKILLS, None),
+        '.gemini/skills': (SKILLS, None),
+        '.gemini/antigravity-cli/skills': (SKILLS, None),
+        '.gemini/config/plugins': (PLUGINS, None),
+        '.gemini/config/hooks.json': (HOOKS, None),
+    },
+    'muse': {
+        # Muse keeps its user rules file next to settings.json; AgentHub writes AGENTS.md there.
+        '.config/muse/AGENTS.md': (RULES, None),
+        '.config/muse/CLAUDE.md': (RULES, None),
+        '.config/muse/skills': (SKILLS, None),
+    },
+    'grok-desktop': {
+        # $GROK_HOME/rules, skills and commands (Grok Build user guide 08 and 12).
+        '.grok/rules': (RULES, None),
+        '.grok/skills': (SKILLS, None),
+        '.grok/commands': (COMMANDS, None),
+        '.cursor/skills': (SKILLS, None),
+    },
+    'junie': {
+        '.junie/AGENTS.md': (RULES, None),
+        '.junie/skills': (SKILLS, None),
+    },
+}
+PATHS = ENVIRONMENT
+
+# Settings files that also list plugins, marketplaces and hooks: only those keys are removed, the rest stays.
+PLUGIN_KEYS = {'claude': {'.claude/settings.json': ('enabledPlugins', 'extraKnownMarketplaces', 'hooks')}}
+
+# What stays, in plain words, for the preview.
+_KEEPS = {
+    'codex': ['Gesprekken', 'Instellingen', 'Inlog', 'Het programma', 'Externe koppelingen (MCP)',
+              'Meegeleverde plugins van OpenAI', 'Plugins uit je ChatGPT-account', 'Ingebouwde skills van Codex'],
+    'claude': ['Gesprekken', 'Instellingen', 'Inlog', 'Het programma', 'Externe koppelingen (MCP)'],
+    'antigravity': ['Gesprekken', 'Instellingen', 'Inlog', 'Het programma', 'Externe koppelingen (MCP)'],
+    'muse': ['Gesprekken', 'Instellingen', 'Inlog', 'Het programma'],
+    'grok-desktop': ['Gesprekken', 'Instellingen', 'Inlog', 'Het programma'],
+    'junie': ['Gesprekken', 'Instellingen', 'Inlog', 'Het programma', 'Externe koppelingen (MCP)',
+              'Gedeelde skills in ~/.agents/skills'],
+}
+# Apps whose reset touches only skills (none at the moment: every app's own rules are known).
+ONLY_SKILLS = frozenset()
+
+# Locations other products read as well; the preview names them explicitly.
+_SHARED = {
+    'codex': {'.agents/skills'},
+    'antigravity': {'.gemini/AGENTS.md', '.gemini/GEMINI.md', '.gemini/skills'},
+    'grok-desktop': {'.cursor/skills'},
+}
+_MAX_FILES = 1_000_000
+
+
+def _check(path, count, device):
+    # Walk without following links. Refuse mounts, reparse points and special
+    # files rather than deleting something outside this app's environment.
+    info = path.lstat()
+    count[0] += 1
+    core.require(count[0] <= _MAX_FILES, 'Te veel bestanden om deze reset veilig te controleren.')
+    linked = stat.S_ISLNK(info.st_mode)
+    core.require(info.st_dev == device and
+                 not (not linked and (os.path.ismount(path) or getattr(info, 'st_file_attributes', 0) & 0x400)),
+                 f'Gekoppelde schijf of map geweigerd: {path}')
+    core.require(linked or stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode),
+                 f'Speciaal bestand geweigerd: {path}')
+    if stat.S_ISDIR(info.st_mode) and not linked:
+        for child in path.iterdir():
+            _check(child, count, device)
+
+
+def _path(h, rel):
+    """The path in the folder the app itself reads (a setting may move it).
+
+    A link at the final path is removed itself, never its target. A linked
+    parent would escape the authorized scope."""
+    base, rest = app_homes.locate(h, rel)
+    p = core.safe_relative(rest)
+    parent = core.safe_path(base, p.parent.as_posix()) if len(p.parts) > 1 else base
+    core.require(not parent.exists() or parent.is_dir(), f'Ongeldige configuratiemap: {parent}')
+    return parent / p.name
+
+
+def _base(h, rel):
+    return app_homes.locate(h, rel)[0]
+
+
+def _shown(h, rel):
+    return app_homes.shown(h, rel)
+
+
+def check_context(h, agent):
+    core.require(isinstance(agent, str) and agent in ENVIRONMENT, 'Kies één AI-app om te resetten.')
+    core.require(not h.pending.exists(), 'Herstel eerst de onderbroken AgentHub-wijziging.')
+    folders = [_path(h, rel) for rel in ENVIRONMENT[agent]]  # also refuses a bad setting
+    core.require(not any(h.root == folder or folder in h.root.parents for folder in folders),
+                 'Kies eerst een AgentHub-werkmap buiten de map van deze AI-app.')
+
+
+def blocked(h, agent):
+    """Why a reset cannot start here, or None; Preview still rechecks the full plan."""
+    try:
+        check_context(h, agent)
+        return None
+    except core.HubError as error:
+        return str(error)
+    except (OSError, ValueError, RuntimeError):
+        return 'AgentHub kan de map van deze AI-app nu niet controleren.'
+
+
+def available(h, agent):
+    return blocked(h, agent) is None
+
+
+def _items(h, agent, account):
+    """(rel, replacement, label): replacement None moves the path away, bytes rewrite the file."""
+    items = []
+    for rel, (label, keep) in ENVIRONMENT[agent].items():
+        src = _path(h, rel)
+        if not (src.exists() or src.is_symlink()):
+            continue
+        if keep is None:
+            items.append((rel, None, label))
+            continue
+        if src.is_symlink() or not src.is_dir():
+            continue
+        items.extend((f'{rel}/{child.name}', None, label) for child in sorted(src.iterdir(), key=lambda p: p.name)
+                     if child.name not in keep)
+    for rel, keys in PLUGIN_KEYS.get(agent, {}).items():
+        doc = _settings(_path(h, rel))
+        if doc is None:
+            continue
+        off = claude_plugins.turned_off(doc.get('enabledPlugins'), account)
+        if not any(doc.get(key) for key in keys if key != 'enabledPlugins') and (doc.get('enabledPlugins') or {}) == off:
+            continue
+        rest = {k: v for k, v in doc.items() if k not in keys} | ({'enabledPlugins': off} if off else {})
+        only_account = not any(doc.get(key) for key in keys)
+        items.append((rel, (json.dumps(rest, ensure_ascii=False, indent=2) + '\n').encode(),
+                      claude_plugins.LABEL if only_account else PLUGIN_LIST))
+    return items
+
+
+def _settings(src):
+    """The JSON settings; empty when there is no file yet, None when AgentHub cannot rewrite it safely."""
+    if src.is_symlink() or (src.exists() and not src.is_file()):
+        return None
+    if not src.exists():
+        return {}
+    try:
+        doc = json.loads(core.read_file(src))
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _account(h, agent, plugins, items):
+    """What this reset does with the plugins from the claude.ai account, for the preview."""
+    if not plugins:
+        return None
+    rel, = PLUGIN_KEYS[agent]
+    if _settings(_path(h, rel)) is None:
+        return {'names': plugins, 'state': 'stay'}
+    return {'names': plugins, 'state': 'turn_off' if any(item[0] == rel for item in items) else 'off'}
+
+
+def _plugin_choice(h, agent):
+    """(what the user can choose, its items): Codex plugins the user added stay unless the user says so.
+
+    A problem here blocks only this choice, never the rest of the reset."""
+    if agent != 'codex':
+        return None, []
+    try:
+        plugins, markets, items = codex_plugins.reset_choice(h)
+        for rel, _, _ in items:
+            _check(_path(h, rel), [0], _base(h, rel).stat().st_dev)
+    except (OSError, core.HubError) as error:
+        why = str(error) if isinstance(error, core.HubError) else 'AgentHub kan de plugins van Codex nu niet lezen.'
+        return {'plugins': [], 'marketplaces': [], 'changes': [], 'blocked': why}, []
+    if not items:
+        return None, []
+    return {'plugins': plugins, 'marketplaces': markets, 'blocked': None,
+            'changes': [{'path': _shown(h, rel), 'label': label} for rel, _, label in items]}, items
+
+
+def plan(h, agent, plugins=False):
+    check_context(h, agent)
+    core.require(type(plugins) is bool, 'Ongeldige keuze voor plugins.')
+    old = core.load(h.ledger, {})
+    h._validate_ledger(old)
+    last = core.read_file(h.last)
+    retire = None
+    if last:
+        tx = json.loads(last)
+        previous, current = tx['old'], tx['new']
+        relevant = {key for key, meta in (previous | current).items() if meta['agent'] == agent}
+        if (any(previous.get(key) != current.get(key) for key in relevant)
+                or any(c['path'] in relevant for c in tx['changes'])):
+            retire = last
+    names = claude_plugins.names(h) if agent == 'claude' else []
+    items = _items(h, agent, names)
+    account = _account(h, agent, names, items)
+    choice, chosen = _plugin_choice(h, agent)
+    jetbrains = jetbrains_acp.mine(h, agent)
+    count = [0]
+    for rel, _, _ in items:
+        if _path(h, rel).exists() or _path(h, rel).is_symlink():  # settings.json may still have to be made
+            _check(_path(h, rel), count, _base(h, rel).stat().st_dev)
+    new = {key: value for key, value in old.items() if value['agent'] != agent}
+    core.require(all(any(key == rel or key.startswith(rel + '/') for rel, _, _ in items)
+                     or not core.safe_path(h.home, key).exists()
+                     for key in old.keys() - new.keys()), 'Onbekende AgentHub-configuratie: reset gestopt.')
+    # The token covers what will be removed (with or without the plugins), not file contents: a running app
+    # may keep writing logs, and those are removed as well.
+    digest = hashlib.sha256(json.dumps(['cli-reset/v7', str(h.home), [_shown(h, rel) for rel in ENVIRONMENT[agent]], str(h.root), agent, old,
+                                        [[rel, rest is not None] for rel, rest, _ in items],
+                                        retire.decode('utf-8', 'replace') if retire else None, jetbrains, choice, account],
+                                       sort_keys=True).encode())
+    public = {'agent': agent, 'token': digest.hexdigest(),
+              'shared_locations': [_shown(h, rel) for rel, _, _ in items if rel in _SHARED.get(agent, ())],
+              'changes': [{'path': _shown(h, rel), 'label': label} for rel, _, label in items]
+              + ([{'path': '~/' + jetbrains_acp.FILE, 'label': 'Agent in de AI-chat en agentsessies van JetBrains'}] if jetbrains else []),
+              'keeps': _KEEPS[agent] + ([claude_plugins.LABEL] if account and account['state'] == 'stay' else []), 'only_skills': agent in ONLY_SKILLS,
+              'keeps_login': True, 'plugin_choice': choice, 'account_plugins': account,
+              'has_changes': bool(items or old != new or retire or jetbrains)}
+    if plugins:
+        core.require(chosen, choice['blocked'] if choice else 'Er zijn geen eigen plugins om te verwijderen.')
+        items = items + chosen
+    return public, items, old, new, retire
+
+
+def _discard(trash):
+    """Delete the moved environment; return the folder if something remains."""
+    def writable(func, path, _):
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+        func(path)
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(trash, onexc=writable)
+        else:
+            shutil.rmtree(trash, onerror=writable)
+    except OSError:
+        pass
+    return str(trash) if trash.exists() else None
+
+
+def apply(h, agent, token, confirmed, plugins=False):
+    core.require(confirmed is True, 'Bevestig het resetten van deze AI-app.')
+    info, items, old, new, retire = plan(h, agent, plugins)
+    core.require(token == info['token'], 'De AI-app is gewijzigd; bekijk de reset opnieuw.')
+    if not info['has_changes'] and not plugins:
+        return {'changed': False, 'leftover': None}
+    # Move everything aside first so a locked file (the app is still open)
+    # leaves the environment untouched instead of half removed.
+    trashes = {}
+
+    def trash_for(base):
+        if base not in trashes:
+            trashes[base] = Path(tempfile.mkdtemp(prefix='.agenthub-reset-', dir=base))
+        return trashes[base]
+    moved = []
+    wrote_ledger = False
+    retired = False
+    try:
+        for i, (rel, replacement, _) in enumerate(items):
+            src = _path(h, rel)
+            dest = None
+            if replacement is None or src.exists():
+                dest = trash_for(_base(h, rel)) / str(i)
+                src.rename(dest)
+            moved.append((rel, dest, replacement))
+            if replacement is not None:
+                core.atomic(src, replacement)
+        if retire:
+            h.last.unlink()
+            retired = True
+        if old != new:
+            core.save(h.ledger, new)
+            wrote_ledger = True
+    except BaseException as error:
+        restored = True
+        for rel, dest, replacement in reversed(moved):
+            try:
+                src = _path(h, rel)
+                if src.exists() or src.is_symlink():
+                    if replacement is None or core.read_file(src) != replacement:
+                        restored = False
+                        continue
+                    src.unlink()
+                if dest:
+                    dest.rename(src)
+            except (OSError, core.HubError):
+                restored = False
+        if retired:
+            try: core.atomic(h.last, retire)
+            except (OSError, core.HubError): restored = False
+        if wrote_ledger:
+            try: core.save(h.ledger, old)
+            except OSError: restored = False
+        if restored:
+            for trash in trashes.values():
+                _discard(trash)
+            raise core.HubError('Reset niet uitgevoerd; er is niets gewijzigd. '
+                                'Sluit de AI-app en probeer het opnieuw.') from error
+        raise core.HubError('Reset onderbroken. Sluit de AI-app; wat nog niet terug kon staat in: '
+                            + ', '.join(map(str, trashes.values()))) from error
+    leftovers = [left for left in map(_discard, trashes.values()) if left]
+    try:
+        jetbrains_acp.remove(h, agent)  # Only AgentHub's own entry, only when unchanged.
+    except (OSError, core.HubError):
+        leftovers.append('~/' + jetbrains_acp.FILE + ' (de agent in de AI-chat en agentsessies van JetBrains)')
+    return {'changed': True, 'leftover': ', '.join(leftovers) or None}

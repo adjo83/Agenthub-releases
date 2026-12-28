@@ -1,0 +1,530 @@
+"""Fresh native CLI binaries, staged and verified before touching the active profile."""
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+import cli_reset
+import install as core
+
+_GOOGLE = 'antigravity-cli-auto-updater-974169037036.us-central1.run.app'
+_STORAGE = 'storage.googleapis.com'
+_CLAUDE = 'downloads.claude.ai'
+_CODEX_API = 'api.github.com'
+_CODEX_GITHUB = 'github.com'
+_CODEX_CDN = 'release-assets.githubusercontent.com'
+_CODEX_CDN_PATH = re.compile(r'/github-production-release-asset/965415649/[0-9a-f-]{36}\Z')
+_CODEX_CAP = 1024 * 1024 * 1024
+_CODEX_COMPONENT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,127}\Z')
+_VERSION = re.compile(r'[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}\Z')
+_GOOGLE_ARCH = {'x86_64': ('amd64', 'x64', 62), 'aarch64': ('arm64', 'arm64', 183)}
+_MAX_BINARY = 350 * 1024 * 1024
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        raise core.HubError('De officiële bron verwees onverwacht door; er is niets geïnstalleerd.')
+
+
+def _codex_cdn_url(url):
+    p = urllib.parse.urlsplit(url)
+    return (p.scheme == 'https' and p.netloc == _CODEX_CDN and bool(_CODEX_CDN_PATH.fullmatch(p.path))
+            and bool(p.query) and not p.fragment)
+
+
+class _CodexReleaseRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        core.require(urllib.parse.urlsplit(req.full_url).netloc == _CODEX_GITHUB and _codex_cdn_url(newurl),
+                     'Onbekende doorverwijzing van de officiële Codex-uitgave.')
+        # Create a clean request; never forward credentials, cookies or headers.
+        return urllib.request.Request(newurl)
+
+
+def _download(url, host, cap, target=None, checksum=None, *, codex_release_asset=False):
+    parts = urllib.parse.urlsplit(url)
+    core.require(parts.scheme == 'https' and parts.netloc == host and not parts.query and not parts.fragment,
+                 'Ongeldige officiële downloadlocatie.')
+    core.require(not codex_release_asset or (host == _CODEX_GITHUB and checksum
+                 and parts.path.startswith('/openai/codex/releases/download/')),
+                 'Ongeldige officiële Codex-downloadlocatie.')
+    opener = urllib.request.build_opener(_CodexReleaseRedirect() if codex_release_asset else _NoRedirect())
+    digest = hashlib.sha256() if checksum and len(checksum) == 64 else hashlib.sha512()
+    deadline = time.monotonic() + 180
+    total = 0
+    data = bytearray()
+    with opener.open(url, timeout=20) as src:
+        core.require(src.status == 200 and (src.geturl() == url or (codex_release_asset and _codex_cdn_url(src.geturl()))),
+                     'Onverwacht antwoord van de officiële bron.')
+        while True:
+            core.require(time.monotonic() < deadline, 'De officiële download duurde te lang.')
+            block = src.read(1024 * 1024)
+            if not block:
+                break
+            total += len(block)
+            core.require(total <= cap, 'De officiële download is groter dan toegestaan.')
+            if target:
+                target.write(block)
+                digest.update(block)
+            else:
+                data.extend(block)
+                digest.update(block)
+    if checksum:
+        core.require(digest.hexdigest() == checksum, 'De officiële download komt niet overeen met de checksum.')
+    return bytes(data)
+
+
+def _is_elf(path, machine):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        with os.fdopen(os.open(path, flags), 'rb') as binary:
+            if not stat.S_ISREG(os.fstat(binary.fileno()).st_mode):
+                return False
+            head = binary.read(64)
+        return (len(head) == 64 and head[:7] == b'\x7fELF\x02\x01\x01'
+                and struct.unpack_from('<H', head, 16)[0] in (2, 3)
+                and struct.unpack_from('<H', head, 18)[0] == machine)
+    except OSError:
+        return False
+
+
+def _candidate(h, agent):
+    # Only verified vendor layouts; no PATH executable/package manager invocation.
+    if agent == 'codex':
+        return _codex_candidate(h)
+    arch = _GOOGLE_ARCH.get(platform.machine().lower())
+    if agent not in ('antigravity', 'claude') or sys.platform != 'linux' or arch is None or os.getuid() == 0:
+        return None
+    try:
+        if not os.confstr('CS_GNU_LIBC_VERSION'):
+            return None
+        bin_dir = core.safe_path(h.home, '.local/bin')
+        launcher = bin_dir / ('agy' if agent == 'antigravity' else 'claude')
+        if core.native_executable(agent, h.home) != str(launcher):
+            return None
+        if agent == 'claude':
+            versions = core.safe_path(h.home, '.local/share/claude/versions')
+            if not launcher.is_symlink() or launcher.lstat().st_uid != os.getuid():
+                return None
+            target = launcher.resolve(strict=True)
+            if target.parent != versions or not _VERSION.fullmatch(target.name):
+                return None
+            dirs = (h.home, bin_dir.parent, bin_dir, versions.parent.parent, versions.parent, versions)
+        else:
+            target = core.safe_path(h.home, '.local/bin/agy')
+            dirs = (h.home, bin_dir.parent, bin_dir)
+        if not _is_elf(target, arch[2]):
+            return None
+        info = target.lstat()
+        if (info.st_uid != os.getuid() or info.st_nlink != 1
+                or info.st_mode & (0o022 | stat.S_ISUID | stat.S_ISGID)
+                or any((m := p.lstat()).st_uid != os.getuid() or m.st_mode & 0o022 or not stat.S_ISDIR(m.st_mode) for p in dirs)
+                or not os.access(target.parent, os.W_OK)):
+            return None
+        return target, arch, (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    except (OSError, ValueError, RuntimeError, core.HubError):
+        return None
+
+
+def available(h, agent):
+    """A local candidate exists; Preview still rechecks the full plan."""
+    try:
+        cli_reset.check_context(h, agent)
+        return _candidate(h, agent) is not None
+    except (OSError, ValueError, RuntimeError, core.HubError):
+        return False
+
+
+def preview(h, agent):
+    core.require(isinstance(agent, str) and agent in cli_reset.PATHS, 'Kies één AI-app.')
+    install = _candidate(h, agent)
+    if install is None:
+        return {'supported': False, 'reason': 'official-reinstall-not-supported'}
+    reset = cli_reset.plan(h, agent)[0]
+    target, arch, stamp = install
+    token = core.sha(json.dumps(['cli-reinstall/v1', reset['token'], str(target), arch, stamp]).encode())
+    return {
+        'supported': True, 'token': token, 'changes': reset['changes'],
+        'agent': agent, 'platform': 'linux',
+        'version_policy': 'latest' if agent == 'antigravity' else 'installed',
+        'installed_version': arch[0] if agent == 'codex' else target.name if agent == 'claude' else None,
+        'shared_locations': reset['shared_locations'], 'keeps': reset['keeps'], 'only_skills': reset['only_skills'],
+        'account_plugins': reset['account_plugins'],
+    }, install, reset['token']
+
+
+def preview_public(h, agent):
+    info = preview(h, agent)
+    return info[0] if isinstance(info, tuple) else info
+
+
+def _stage_google(work, arch):
+    platform_id, binary_arch, machine = arch
+    meta = json.loads(_download(f'https://{_GOOGLE}/manifests/linux_{platform_id}.json', _GOOGLE, 65536))
+    version, url, sha = (meta.get(k, '') for k in ('version', 'url', 'sha512'))
+    core.require(isinstance(version, str) and re.fullmatch(r'[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}', version)
+                 and isinstance(sha, str) and re.fullmatch(r'[a-f0-9]{128}', sha),
+                 'Onbekende versie of checksum van Antigravity.')
+    storage_arch = 'arm' if binary_arch == 'arm64' else binary_arch
+    expected = (rf'https://{re.escape(_STORAGE)}/antigravity-public/antigravity-cli/'
+                rf'{re.escape(version)}-[0-9]{{1,32}}/linux-{storage_arch}/cli_linux_{binary_arch}\.tar\.gz')
+    core.require(isinstance(url, str) and re.fullmatch(expected, url), 'Onbekende Antigravity-uitgave.')
+    archive = work/'download.tar.gz'
+    with archive.open('xb') as f:
+        _download(url, _STORAGE, _MAX_BINARY, f, sha)
+    fresh = work/'fresh'
+    with tarfile.open(archive, 'r:gz') as package:
+        # The supported vendor package contains exactly one file. Never extract
+        # names, metadata, directories, links, or files outside this workspace.
+        candidate = package.next()
+        core.require(candidate is not None and candidate.name == 'antigravity'
+                     and candidate.isfile() and 0 < candidate.size <= _MAX_BINARY,
+                     'De officiële Antigravity-uitgave heeft een onbekende indeling.')
+        with package.extractfile(candidate) as src, fresh.open('xb') as out:
+            total = 0
+            while block := src.read(1024 * 1024):
+                total += len(block)
+                core.require(total <= candidate.size, 'De uitgepakte CLI is groter dan aangekondigd.')
+                out.write(block)
+            core.require(total == candidate.size and package.next() is None,
+                         'De officiële Antigravity-uitgave heeft een onbekende indeling.')
+    fresh.chmod(0o700)
+    core.require(_is_elf(fresh, machine), 'De download is geen uitvoerbare CLI voor dit apparaat.')
+    _verify_version(fresh, work, version, 'antigravity')
+    return fresh, version
+
+
+def _verify_version(fresh, work, version, agent):
+    isolated = work/'home'
+    isolated.mkdir(mode=0o700)
+    env = {'HOME': str(isolated), 'PATH': '/usr/bin:/bin', 'AGY_CLI_DISABLE_AUTO_UPDATE': 'true',
+           'XDG_CONFIG_HOME': str(isolated), 'XDG_CACHE_HOME': str(isolated)}
+    if agent == 'codex':
+        env.update(CODEX_HOME=str(isolated), XDG_DATA_HOME=str(isolated), XDG_STATE_HOME=str(isolated))
+    if agent == 'claude':
+        env.update(CLAUDE_CONFIG_DIR=str(isolated), DISABLE_AUTOUPDATER='1', DISABLE_TELEMETRY='1')
+    output = subprocess.run([str(fresh), '--version'], cwd=isolated, env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, check=True).stdout
+    core.require(len(output) < 500 and re.search(rb'(?<![\d.])'+re.escape(version.encode())+rb'(?![\d.])', output),
+                 'De nieuwe CLI meldt niet de verwachte versie.')
+
+def _stage_claude(work, arch, version):
+    core.require(_VERSION.fullmatch(version), 'Onbekende geïnstalleerde Claude Code-versie.')
+    _, cpu, machine = arch
+    base = f'https://{_CLAUDE}/claude-code-releases/{version}'
+    target = f'linux-{cpu}'
+    manifest = json.loads(_download(base+'/manifest.json', _CLAUDE, 128 * 1024))
+    platform_release = manifest['platforms'][target]
+    sha, size = platform_release.get('checksum'), platform_release.get('size')
+    core.require(manifest['version'] == version and platform_release.get('binary') == 'claude'
+                 and isinstance(sha, str) and re.fullmatch(r'[a-f0-9]{64}', sha)
+                 and type(size) is int and 0 < size <= 650 * 1024 * 1024, 'Onbekende officiële Claude Code-uitgave.')
+    fresh = work/'fresh'
+    with fresh.open('xb') as f:
+        _download(base+f'/{target}/claude', _CLAUDE, size, f, sha)
+    fresh.chmod(0o700)
+    core.require(fresh.stat().st_size == size and _is_elf(fresh, machine),
+                 'De officiële download is geen Claude Code voor dit apparaat.')
+    _verify_version(fresh, work, version, 'claude')
+    return fresh, version
+
+
+def apply(h, agent, token, confirmed):
+    core.require(confirmed is True, 'Bevestig de herinstallatie.')
+    original = preview(h, agent)
+    core.require(isinstance(original, tuple), 'Deze installatie kan niet automatisch opnieuw worden geïnstalleerd.')
+    info, (target, arch, old_stamp), reset_token = original
+    core.require(token == info['token'], 'De installatie is gewijzigd. Bekijk het plan opnieuw.')
+    if agent == 'codex':
+        return _apply_codex(h, token, target, arch, reset_token)
+    # Retain the previous binary if a concurrent updater prevents rollback.
+    # A TemporaryDirectory would delete the only recovery copy on exception.
+    work = Path(tempfile.mkdtemp(prefix='.agenthub-reinstall-', dir=target.parent))
+    safe_to_clean = True
+    try:
+        try:
+            fresh, version = (_stage_claude(work, arch, target.name) if agent == 'claude' else _stage_google(work, arch))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, tarfile.TarError, subprocess.SubprocessError) as error:
+            raise core.HubError('De officiële CLI kon niet worden opgehaald of gecontroleerd; er is niets gewijzigd.') from error
+        checked = preview(h, agent)
+        core.require(isinstance(checked, tuple) and checked[0]['token'] == token,
+                     'De installatie of persoonlijke instellingen zijn gewijzigd. Er is niets toegepast.')
+        old = work/'previous-cli'
+        os.link(target, old, follow_symlinks=False)
+        stamp = old.lstat()
+        core.require(_signature(stamp)[:5] == old_stamp[:5],
+                     'De lokale CLI is vervangen. Er is niets toegepast.')
+        new_file = fresh.stat()
+        core.require(_signature(target.lstat()) == _signature(stamp),
+                     'De lokale CLI is vervangen. Er is niets toegepast.')
+        os.replace(fresh, target)
+        safe_to_clean = False
+        try:
+            reset = cli_reset.apply(h, agent, reset_token, confirmed=True)
+        except BaseException as error:
+            try:
+                current = target.lstat()
+                if (current.st_dev, current.st_ino) == (new_file.st_dev, new_file.st_ino):
+                    os.replace(old, target)
+                    safe_to_clean = True
+            except OSError:
+                pass
+            if not safe_to_clean:
+                raise core.HubError('Herinstallatie onderbroken. De vorige CLI is bewaard op: '
+                                    + str(old)) from error
+            raise
+        safe_to_clean = True
+    finally:
+        if safe_to_clean:
+            shutil.rmtree(work, ignore_errors=True)
+    return {'reinstalled': True, 'version': version, 'leftover': reset['leftover']}
+
+
+def _owned(info):
+    return info.st_uid == os.getuid() and not info.st_mode & (0o022 | stat.S_ISUID | stat.S_ISGID)
+
+
+def _signature(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _codex_paths(name):
+    parts = name.split('/')
+    core.require(len(parts) <= 12 and len(name) <= 512 and all(_CODEX_COMPONENT.fullmatch(p) for p in parts)
+                 and (parts[0] in ('bin', 'codex-path', 'codex-resources') or name == 'codex-package.json'),
+                 'De officiële Codex-uitgave bevat een onbekend pad.')
+    return parts
+
+
+def _codex_metadata(package, version, triple, machine):
+    manifest = json.loads(core.read_file(package/'codex-package.json'))
+    core.require(manifest['layoutVersion'] == 1 and manifest['version'] == version
+                 and manifest['target'] == triple and manifest['variant'] == 'codex'
+                 and manifest['entrypoint'] == 'bin/codex' and manifest['pathDir'] == 'codex-path'
+                 and manifest['resourcesDir'] == 'codex-resources'
+                 and manifest.get('execServer', 'bin/codex-exec-server') == 'bin/codex-exec-server',
+                 'Het Codex-pakket gebruikt een onbekende indeling.')
+    expected = ['bin/codex', 'bin/codex-code-mode-host', 'codex-path/rg', 'codex-resources/bwrap']
+    if 'execServer' in manifest:
+        expected.append('bin/codex-exec-server')
+    for rel in expected:
+        p = core.safe_path(package, rel)
+        core.require(_is_elf(p, machine) and os.access(p, os.X_OK), 'Een uitvoerbaar Codex-onderdeel ontbreekt.')
+
+
+def _codex_tree(package):
+    # Reject even same-device Linux bind mounts before anything can move or clean up.
+    mount_prefix = os.fsencode(str(package))
+    for line in Path('/proc/self/mountinfo').read_bytes().splitlines():
+        field = re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m[1], 8)]), line.split(b' ')[4])
+        core.require(field != mount_prefix and not field.startswith(mount_prefix+b'/'),
+                     'Een gekoppelde Codex-map kan niet automatisch worden vervangen.')
+    root = package.lstat()
+    core.require(_owned(root) and stat.S_ISDIR(root.st_mode), 'Geen veilige Codex-pakketmap.')
+    tree = {'.': _signature(root)}
+    todo = [package]
+    while todo:
+        for path in todo.pop().iterdir():
+            rel = path.relative_to(package).as_posix()
+            info = path.lstat()
+            core.require(len(tree) < 1024 and info.st_uid == os.getuid() and info.st_dev == root.st_dev
+                         and (stat.S_ISLNK(info.st_mode) or _owned(info)),
+                         'Onbekende bestanden in de Codex-pakketmap.')
+            if rel == 'codex':
+                core.require(stat.S_ISLNK(info.st_mode) and os.readlink(path) == 'bin/codex',
+                             'Ongeldige Codex-snelkoppeling.')
+            else:
+                _codex_paths(rel)
+                if stat.S_ISDIR(info.st_mode):
+                    todo.append(path)
+                else:
+                    core.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                                 'Geen regulier Codex-pakketbestand.')
+            tree[rel] = _signature(info)
+    core.require('codex' in tree, 'Codex-installatie is niet compleet.')
+    return sorted(tree.items())
+
+
+def _codex_candidate(h):
+    cpu = platform.machine().lower()
+    arch = _GOOGLE_ARCH.get(cpu)
+    if (sys.platform != 'linux' or arch is None or os.getuid() == 0
+            or os.environ.get('CODEX_HOME') not in (None, '', str(h.home/'.codex'))):
+        return None
+    try:
+        # Atomic directory exchange is needed. Do not select an unproven fallback.
+        if not getattr(ctypes.CDLL(None), 'renameat2', None):
+            return None
+        triple = f'{cpu}-unknown-linux-musl'
+        bin_dir = core.safe_path(h.home, '.local/bin')
+        releases = core.safe_path(h.home, '.codex/packages/standalone/releases')
+        standalone = releases.parent
+        launcher = bin_dir/'codex'
+        current = standalone/'current'
+        dirs = (h.home, bin_dir.parent, bin_dir, standalone.parent.parent, standalone.parent, standalone, releases)
+        if (core.native_executable('codex', h.home) != str(launcher)
+                or any(not stat.S_ISDIR((i := p.lstat()).st_mode) or not _owned(i) for p in dirs)
+                or any(not p.is_symlink() or p.lstat().st_uid != os.getuid() for p in (launcher, current))
+                or os.readlink(launcher) != str(current/'bin/codex')):
+            return None
+        target = Path(os.readlink(current))
+        version, suffix, rest = target.name.partition('-')
+        if (target.parent != releases or not suffix or rest != triple or not _VERSION.fullmatch(version)
+                or not os.access(releases, os.W_OK)):
+            return None
+        tree = _codex_tree(target)
+        _codex_metadata(target, version, triple, arch[2])
+        stamp = (_signature(launcher.lstat()), _signature(current.lstat()), tree)
+        return target, (version, triple, arch[2]), stamp
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, core.HubError):
+        return None
+
+
+def _codex_asset(manifest, base, name, cap):
+    matches = [a for a in manifest['assets'] if a.get('name') == name]
+    core.require(len(matches) == 1, 'Codex-uitgave zonder uniek pakket.')
+    asset = matches[0]
+    digest, size, url = asset.get('digest'), asset.get('size'), asset.get('browser_download_url')
+    core.require(isinstance(digest, str) and re.fullmatch(r'sha256:[a-f0-9]{64}', digest)
+                 and type(size) is int and 0 < size <= cap and url == base+'/'+name,
+                 'Ongeldige bron, grootte of checksum van het Codex-pakket.')
+    return digest[7:], size
+
+
+def _extract_codex(archive, fresh):
+    fresh.mkdir(mode=0o700)
+    seen = set()
+    total = 0
+    with tarfile.open(archive, 'r|gz') as package:
+        for member in package:
+            parts = _codex_paths(member.name)
+            core.require(len(seen) < 1024 and member.name not in seen and not member.issparse()
+                         and (member.isdir() or member.isfile()), 'Onbekend onderdeel in het Codex-pakket.')
+            seen.add(member.name)
+            p = fresh.joinpath(*parts)
+            if member.isdir():
+                p.mkdir(parents=True, exist_ok=True, mode=0o700)
+                continue
+            total += member.size
+            core.require(0 <= member.size <= _CODEX_CAP and total <= _CODEX_CAP,
+                         'Het uitgepakte Codex-pakket overschrijdt de limiet.')
+            p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with package.extractfile(member) as src, p.open('xb') as out:
+                shutil.copyfileobj(src, out, length=1024 * 1024)
+            core.require(p.stat().st_size == member.size, 'Een Codex-pakketbestand is onvolledig.')
+            p.chmod(0o700 if member.mode & 0o111 else 0o600)
+    (fresh/'codex').symlink_to('bin/codex')
+
+
+def _stage_codex(work, arch):
+    version, triple, machine = arch
+    core.require(_VERSION.fullmatch(version) and triple in ('x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl'),
+                 'Onbekend Codex-platform of versienummer.')
+    tag = f'rust-v{version}'
+    data = json.loads(_download(f'https://{_CODEX_API}/repos/openai/codex/releases/tags/{tag}', _CODEX_API, 1024 * 1024))
+    core.require(data['tag_name'] == tag and data.get('draft') is False and data.get('prerelease') is False,
+                 'Onverwachte Codex-uitgave.')
+    base = f'https://{_CODEX_GITHUB}/openai/codex/releases/download/{tag}'
+    asset = f'codex-package-{triple}.tar.gz'
+    sums_name = 'codex-package_SHA256SUMS'
+    sum_digest, sum_size = _codex_asset(data, base, sums_name, 65536)
+    sums_bytes = _download(base+'/'+sums_name, _CODEX_GITHUB, sum_size, checksum=sum_digest, codex_release_asset=True)
+    core.require(len(sums_bytes) == sum_size, 'Het Codex-checksumbestand is onvolledig.')
+    digest, size = _codex_asset(data, base, asset, _CODEX_CAP)
+    entries = [line.split()[0] for line in sums_bytes.decode('ascii').splitlines()
+               if len(line.split()) == 2 and line.split()[1] == asset]
+    core.require(entries == [digest], 'De officiële Codex-checksums komen niet overeen.')
+    archive = work/'download.tar.gz'
+    with archive.open('xb') as f:
+        _download(base+'/'+asset, _CODEX_GITHUB, size, f, digest, codex_release_asset=True)
+    core.require(archive.stat().st_size == size, 'Het officiële Codex-pakket is onvolledig.')
+    fresh = work/'fresh'
+    _extract_codex(archive, fresh)
+    _codex_metadata(fresh, version, triple, machine)
+    _verify_version(fresh/'bin/codex', work, version, 'codex')
+    archive.unlink()
+    return fresh
+
+
+@contextlib.contextmanager
+def _codex_lock(standalone):
+    import fcntl
+
+    path = standalone/'install.lock'
+    alternative = standalone/'install.lock.d'
+    core.require(not os.path.lexists(alternative), 'De Codex-installer is bezig. Probeer het daarna opnieuw.')
+    with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600), 'r+b') as handle:
+        info = os.fstat(handle.fileno())
+        core.require(stat.S_ISREG(info.st_mode) and _owned(info) and info.st_nlink == 1,
+                     'De Codex-installer gebruikt geen veilig slot.')
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise core.HubError('De Codex-installer is bezig. Probeer het daarna opnieuw.') from error
+        lock = path.lstat()
+        core.require((lock.st_dev, lock.st_ino) == (info.st_dev, info.st_ino) and not os.path.lexists(alternative),
+                     'Het Codex-slot is gewijzigd. Probeer het daarna opnieuw.')
+        yield
+
+
+def _exchange_dirs(first, second):
+    exchange = ctypes.CDLL(None, use_errno=True).renameat2
+    exchange.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    exchange.restype = ctypes.c_int
+    if exchange(-100, os.fsencode(first), -100, os.fsencode(second), 2) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def _apply_codex(h, token, target, arch, reset_token):
+    # Stage beside the real package so an atomic exchange cannot span devices.
+    work = Path(tempfile.mkdtemp(prefix='.agenthub-reinstall-', dir=target.parent))
+    safe_to_clean = True
+    try:
+        try:
+            fresh = _stage_codex(work, arch)
+            with _codex_lock(target.parent.parent):
+                checked = preview(h, 'codex')
+                core.require(isinstance(checked, tuple) and checked[0]['token'] == token,
+                             'Codex of persoonlijke instellingen zijn gewijzigd. Er is niets toegepast.')
+                new_info = fresh.lstat()
+                _exchange_dirs(fresh, target)
+                safe_to_clean = False
+                try:
+                    reset = cli_reset.apply(h, 'codex', reset_token, confirmed=True)
+                except BaseException as error:
+                    try:
+                        live = target.lstat()
+                        if (live.st_dev, live.st_ino) == (new_info.st_dev, new_info.st_ino):
+                            _exchange_dirs(fresh, target)
+                            safe_to_clean = True
+                    except OSError:
+                        pass
+                    if not safe_to_clean:
+                        raise core.HubError('Herinstallatie onderbroken. De vorige Codex CLI is bewaard op: '
+                                            + str(fresh)) from error
+                    raise
+                safe_to_clean = True
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, tarfile.TarError, subprocess.SubprocessError) as error:
+            message = ('Het officiële Codex-pakket kon niet worden gecontroleerd of geïnstalleerd; er is niets toegepast.'
+                       if safe_to_clean else 'Codex kon niet automatisch worden hersteld. De oude CLI is bewaard.')
+            raise core.HubError(message) from error
+    finally:
+        if safe_to_clean:
+            shutil.rmtree(work, ignore_errors=True)
+    return {'reinstalled': True, 'version': arch[0], 'leftover': reset['leftover']}
